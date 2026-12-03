@@ -498,14 +498,15 @@ elif treatment_plans and np_patients:
     converted = patients_with_plan & (np_with_more | future_np_patients)
     no_activity = patients_with_plan - converted
     no_plan = np_patients - patients_with_plan
+    # "With treatment plan" is omitted: it matches New patients, so the two
+    # activity rows below are the breakdown and stay a share of New patients.
     tp_rows = [
         {"Metric": "New patients", "Count": str(len(np_patients)), "%": "100%"},
-        {"Metric": "With treatment plan", "Count": str(len(patients_with_plan)), "%": f"{100*len(patients_with_plan)/len(np_patients):.0f}%"},
         {"Metric": "→ Completed or scheduled", "Count": str(len(converted)), "%": f"{100*len(converted)/len(np_patients):.0f}%"},
         {"Metric": "→ No activity yet", "Count": str(len(no_activity)), "%": f"{100*len(no_activity)/len(np_patients):.0f}%"},
         {"Metric": "No treatment plan", "Count": str(len(no_plan)), "%": f"{100*len(no_plan)/len(np_patients):.0f}%"},
     ]
-    st.dataframe(pd.DataFrame(tp_rows), use_container_width=True, hide_index=True, height=220)
+    st.dataframe(pd.DataFrame(tp_rows), use_container_width=True, hide_index=True, height=40 + 35 * len(tp_rows))
 else:
     st.info("Treatment plan data not available.")
 
