@@ -18,6 +18,8 @@ TOKEN_URL = "https://sso.curvehero.com/connect/token"
 # Pages of 100. A full catalog is only a few dozen requests; this only stops a
 # next link that never ends. Hitting it raises instead of returning a short list.
 _TREATMENT_PLAN_PAGE_LIMIT = 500
+# Patients come 100 per page. The old limit of 10 extra pages broke at ~1,000 patients.
+_PATIENT_PAGE_LIMIT = 200
 DEFAULT_SCOPES = (
     "appointment:read patient:read clinic:read staff:read schedule:read "
     "appointment_tag:read chargeable_item:read insurance:read "
@@ -264,7 +266,7 @@ class CurveAPI:
             params["status"] = status
         if changed_since:
             params["changedSince"] = changed_since
-        return self._get_all_pages("patient", params, max_pages=10)
+        return self._get_all_pages("patient", params, max_pages=_PATIENT_PAGE_LIMIT)
 
     def get_appointment_items(self, start_date: str, end_date: str) -> list[dict]:
         """Future (or any) appointment procedures with cost."""

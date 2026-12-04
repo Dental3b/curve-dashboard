@@ -1,6 +1,7 @@
 """Optional authenticated WhatsApp funnel section for the existing dashboard."""
 from __future__ import annotations
 
+import logging
 from base64 import b64encode
 from datetime import datetime, timedelta
 from urllib.parse import urlsplit
@@ -8,6 +9,8 @@ from zoneinfo import ZoneInfo
 
 from whatsapp_webhook.funnel_report import report_rows, validate_report
 from whatsapp_live import fetch_live_contacts, build_live_report, LiveNotReady, stamp
+
+logger = logging.getLogger(__name__)
 
 
 def fetch_funnel_report(base_url: str, token: str, start: str, end: str, session=None):
@@ -139,5 +142,8 @@ def render_whatsapp_funnel(st, secret, start_date, end_date, api=None):
         st.caption("Each person counts once per date range. Shared phone matches and recent single messages remain In progress / match pending. A single message moves to Initial message, no further reply after 24 hours. Treatment requires a completed visit, a billed clinical procedure and collections over $49; formal acceptance is not inferred.")
     except LiveNotReady:
         st.warning("Live capture is not available yet. The cloud receiver must be updated once. Historical reports use the same selected date range.")
-    except Exception:
+    except Exception as exc:
+        # Type name only: messages can carry URLs or response text. Never log request bodies or tokens.
+        logger.error("WhatsApp funnel refresh failed: %s", type(exc).__name__)
         st.warning("Live data could not be refreshed. Missing data is not replaced with zeros. Please try again shortly.")
+        st.caption(f"Support code: {type(exc).__name__}")
