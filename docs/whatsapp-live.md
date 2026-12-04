@@ -26,7 +26,7 @@ Run from the repository in an authenticated Cloud Shell:
 bash scripts/deploy_live_whatsapp.sh YOUR_PROJECT_ID
 ```
 
-The script preserves the existing Cloud Run identity, secret references and IAM. It sets LIVE_CAPTURE_SINCE on the first deployment and preserves it thereafter. The verification posts an empty patient registry to the authenticated endpoint and reports only aggregate counts; it does not send messages or create fake activity.
+The script preserves the existing Cloud Run identity, secret references and IAM. It sets LIVE_CAPTURE_SINCE on the first deployment and preserves it thereafter. It also mounts INGEST_API_TOKEN from Secret Manager for WhatsApp Web ingest; see [whatsapp-web-ingest.md](whatsapp-web-ingest.md). The verification posts an empty patient registry to the authenticated endpoint and an empty ingest batch, and reports only aggregate counts; it does not send messages or create fake activity.
 
 After deployment, a real inbound message must verify the webhook-to-dashboard path before calling the feature operational. Unit tests cannot verify external Meta delivery.
 
@@ -35,3 +35,5 @@ After deployment, a real inbound message must verify the webhook-to-dashboard pa
 Daily activity starts with this receiver deployment. The first day is partial. Earlier first_seen records cannot reconstruct daily activity or message counts. Historical verified aggregates remain separate under Verified historical report with their exact dates. They are not added to live totals, because they lack the identifiers required for deduplication. Earlier history needs a separately verified, identified backfill.
 
 No unrelated PDR automation, Meta asset assignment or outgoing messaging configuration is changed. No cron service is required to receive WhatsApp activity.
+
+WhatsApp Web ingest can record identified inbound events on or after LIVE_CAPTURE_SINCE through the same daily activity and first-contact records. Events earlier than that boundary are discarded, so the dashboard statement that earlier messages have not been recovered stays accurate. Setup is in [whatsapp-web-ingest.md](whatsapp-web-ingest.md).

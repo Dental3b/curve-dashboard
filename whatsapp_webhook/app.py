@@ -11,6 +11,7 @@ from google.cloud import firestore
 from logic import contact_key, extract_first_messages, verify_signature
 from funnel_report import iso_date, validate_report
 from live_capture import inbound_events, remember_event, aggregate_contacts, ACTIVITY
+from ingest import IngestRejected, parse_capture_since, parse_events
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
@@ -127,16 +128,17 @@ def monthly_summary():
 @app.get("/privacy")
 def privacy_notice():
     return Response("""Dental 3B Dashboard — Privacy Notice
-Effective date: October 26, 2026
+Effective date: December 4, 2026
 
 Dental 3B operates this internal analytics integration to count unique
 people who contact the clinic through WhatsApp.
 
-The integration receives incoming message events from Meta. For its
-counter, it stores a keyed, coded identifier derived from the sender's
-WhatsApp identifier and the date and time of the earliest message it
-has received for that identifier. This identifier is pseudonymous,
-not anonymous.
+The integration receives incoming message events from Meta. The clinic
+may also submit the times of incoming WhatsApp messages from its own
+WhatsApp session. For its counter, it stores a keyed, coded identifier
+derived from the sender's WhatsApp identifier and the date and time of
+the earliest message it has received for that identifier. This
+identifier is pseudonymous, not anonymous.
 
 The counter does not store message text, names, media, or phone numbers
 in clear text. The original WhatsApp conversations and other clinic
@@ -259,6 +261,56 @@ def live_contacts():
     except Exception:
         app.logger.error("Live activity report unavailable")
         return jsonify({"error": "live report unavailable"}), 503
+
+
+@app.post("/api/ingest-events")
+def ingest_events():
+    expected = os.environ.get("INGEST_API_TOKEN", "").strip()
+    supplied = request.headers.get("Authorization", "").strip()
+    if not expected or not hmac.compare_digest(supplied, f"Bearer {expected}"):
+        return jsonify({"error": "unauthorized"}), 401
+    try:
+        events = parse_events(request.get_json(silent=True), now=datetime.now(timezone.utc))
+    except IngestRejected as rejected:
+        body = {"error": "invalid request"}
+        if rejected.index is not None:
+            body["index"] = rejected.index
+        return jsonify(body), 400
+    try:
+        capture_since = parse_capture_since(os.environ.get("LIVE_CAPTURE_SINCE", ""))
+    except ValueError:
+        return jsonify({"error": "live capture not configured"}), 503
+    try:
+        hash_secret = _required_env("CONTACT_HASH_KEY")
+        pending = [event for event in events if event.stamp >= capture_since]
+        skipped = len(events) - len(pending)
+        accepted = 0
+        duplicate = 0
+        if pending:
+            db = _firestore_client()
+            for event in pending:
+                _remember_earliest_contact(db, event.phone, event.stamp, hash_secret)
+                stored = remember_event(db, event.phone, event.event_id, event.stamp, hash_secret)
+                if stored is True:
+                    accepted += 1
+                elif stored is False:
+                    duplicate += 1
+                else:
+                    raise RuntimeError("unexpected capture result")
+        app.logger.info(
+            "WA_INGEST received=%s accepted=%s duplicate=%s skipped_before_capture=%s",
+            len(events), accepted, duplicate, skipped,
+        )
+        return jsonify({
+            "ok": True,
+            "received": len(events),
+            "accepted": accepted,
+            "duplicate": duplicate,
+            "skipped_before_capture": skipped,
+        })
+    except Exception as exc:
+        app.logger.error("WhatsApp ingest processing failed: %s", type(exc).__name__)
+        return jsonify({"error": "ingest unavailable"}), 503
 
 
 if __name__ == "__main__":
