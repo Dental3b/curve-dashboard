@@ -12,6 +12,22 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+# Streamlit reruns this file after a deploy but leaves local modules cached in
+# sys.modules. Reload them, dependencies first, so Streamlit Cloud does not
+# keep a stale copy.
+import importlib
+
+import curve_api as _curve_api
+importlib.reload(_curve_api)
+import month_projection as _month_projection
+importlib.reload(_month_projection)
+import whatsapp_webhook.funnel_report as _funnel_report
+importlib.reload(_funnel_report)
+import whatsapp_live as _whatsapp_live
+importlib.reload(_whatsapp_live)
+import whatsapp_funnel as _whatsapp_funnel
+importlib.reload(_whatsapp_funnel)
+
 from curve_api import CurveAPI, IncompletePagination, _get_secret
 from month_projection import (
     active_appointment_ids,
