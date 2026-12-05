@@ -8,6 +8,7 @@ from month_projection import (
     filter_active_scheduled_items,
     future_treatment_value,
     plan_created_date,
+    projected_collections,
     projected_total,
     rest_of_month_start,
     scheduled_new_patient_ids,
@@ -107,6 +108,39 @@ class ActiveScheduledItemsTests(unittest.TestCase):
         kept = filter_active_scheduled_items(items, active_appointment_ids(appointments))
         self.assertEqual(len(kept), 2)
         self.assertEqual(sum_scheduled(kept), Decimal("7"))
+
+
+class CollectionsProjectionTests(unittest.TestCase):
+    def test_normal_case_applies_the_collection_rate_to_scheduled(self):
+        # Collections are 71.7% of adjusted production. $1,000 still booked
+        # contributes $717, on top of the $7,170 already collected.
+        self.assertEqual(
+            projected_collections(Decimal("7170.00"), Decimal("10000.00"), Decimal("1000.00")),
+            Decimal("7887.00"),
+        )
+
+    def test_rate_above_100_percent_is_clamped(self):
+        # 150 / 100 = 150%. Scheduled dollars are counted once, not at 150%.
+        self.assertEqual(
+            projected_collections(Decimal("150.00"), Decimal("100.00"), Decimal("40.00")),
+            Decimal("190.00"),
+        )
+
+    def test_zero_production_uses_rate_zero(self):
+        self.assertEqual(
+            projected_collections(Decimal("80.00"), Decimal("0"), Decimal("500.00")),
+            Decimal("80.00"),
+        )
+        self.assertEqual(
+            projected_collections(Decimal("0"), 0, Decimal("500")),
+            Decimal("0"),
+        )
+
+    def test_negative_rate_is_clamped_to_zero(self):
+        self.assertEqual(
+            projected_collections(Decimal("-25.00"), Decimal("100.00"), Decimal("40.00")),
+            Decimal("-25.00"),
+        )
 
 
 class FutureNewPatientTests(unittest.TestCase):

@@ -125,6 +125,26 @@ def projected_total(production, scheduled) -> Decimal:
     return Decimal(production) + Decimal(scheduled)
 
 
+def projected_collections(collections, production, scheduled) -> Decimal:
+    """Collections already posted, plus booked treatment at the collection rate.
+
+    The rate is collections / production, clamped to [0, 1]. Production of 0
+    uses rate 0, so the projection equals collections already posted.
+    """
+    collected = Decimal(collections)
+    produced = Decimal(production)
+    booked = Decimal(scheduled)
+    if produced == 0:
+        rate = Decimal(0)
+    else:
+        rate = collected / produced
+        if rate < 0:
+            rate = Decimal(0)
+        elif rate > 1:
+            rate = Decimal(1)
+    return collected + booked * rate
+
+
 def future_treatment_value(items: list[dict] | None, known_appointment_ids: set[str]) -> Decimal:
     """Sum item cost once.
 

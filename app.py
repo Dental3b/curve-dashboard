@@ -22,6 +22,7 @@ from month_projection import (
     item_amount,
     item_appointment_id,
     plan_created_date,
+    projected_collections,
     projected_total,
     rest_of_month_start,
     scheduled_new_patient_ids,
@@ -358,6 +359,7 @@ prev_np_with_more = set()
 prev_production = Decimal(0)
 prev_payments = Decimal(0)
 prev_full_production = Decimal(0)
+prev_full_payments = Decimal(0)
 if prev_ledger:
     for entry in prev_ledger:
         calc = entry.get("calculations") or {}
@@ -367,6 +369,7 @@ if prev_full_ledger:
     for entry in prev_full_ledger:
         calc = entry.get("calculations") or {}
         prev_full_production += Decimal(str(calc.get("production") or 0))
+        prev_full_payments += Decimal(str(calc.get("payments") or 0))
         if entry.get("transactionType") == "Invoice":
             amt = Decimal(str(entry.get("amount") or 0))
             pid = str(entry.get("patientId") or "")
@@ -439,13 +442,15 @@ active_appt_ids = active_appointment_ids(future_appts)
 active_items = filter_active_scheduled_items(future_items, active_appt_ids)
 scheduled_total = sum_scheduled(active_items)
 month_projection = projected_total(production, scheduled_total)
+collections_projection = projected_collections(payments, production, scheduled_total)
 
 st.markdown("---")
 st.subheader("Financials")
-prod_col, sched_col, proj_col = st.columns(3)
+prod_col, sched_col, proj_col, coll_proj_col = st.columns(4)
 prod_col.metric("Production MTD (done)", f"${production:,.2f}")
 sched_col.metric("Scheduled rest of month (already booked)", f"${scheduled_total:,.2f}")
-proj_col.metric("Month projection (done + scheduled)", f"${month_projection:,.2f}")
+proj_col.metric("Month projection · production (done + scheduled)", f"${month_projection:,.2f}")
+coll_proj_col.metric("Month projection · collections", f"${collections_projection:,.2f}")
 
 fin_scorecard = pd.DataFrame({
     "KPI": [
@@ -455,7 +460,8 @@ fin_scorecard = pd.DataFrame({
         "Production / Patient",
         "Days in range",
         "Scheduled (rest of month)",
-        "Month projection",
+        "Month projection (production)",
+        "Month projection (collections)",
     ],
     curr_label: [
         f"${production:,.2f}",
@@ -465,6 +471,7 @@ fin_scorecard = pd.DataFrame({
         str(days_in_range),
         f"${scheduled_total:,.2f}",
         f"${month_projection:,.2f}",
+        f"${collections_projection:,.2f}",
     ],
     prev_label: [
         f"${prev_production:,.2f}",
@@ -474,10 +481,14 @@ fin_scorecard = pd.DataFrame({
         str(prev_days),
         "—",
         f"${prev_full_production:,.2f}",
+        f"${prev_full_payments:,.2f}",
     ],
 })
-st.dataframe(fin_scorecard, use_container_width=True, hide_index=True, height=300)
-st.caption("Month projection = Production MTD + scheduled (rest of month)")
+st.dataframe(fin_scorecard, use_container_width=True, hide_index=True, height=340)
+st.caption(
+    "Month projection (production) = Production MTD + scheduled rest of month. "
+    "Month projection (collections) = Collections MTD + scheduled × (Collections MTD ÷ Adjusted Production MTD), with that rate clamped to 0–100%."
+)
 
 # ---------------------------------------------------------------------------
 # 2. Treatment Plans (new patients)
