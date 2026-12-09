@@ -73,6 +73,10 @@ class LedgerMathTests(unittest.TestCase):
         self.assertEqual(summary.positive_outstanding, Decimal("471.00"))
         self.assertEqual(summary.prior_payments, Decimal("424.00"))
         self.assertEqual(summary.positive_outstanding - summary.prior_payments, summary.saldo)
+        self.assertEqual(
+            summary.production - summary.credit_applied - summary.adjustments_total - summary.payments_on_this_production,
+            summary.positive_outstanding,
+        )
         self.assertEqual(summary.deposits, Decimal("2494.00"))
         self.assertEqual(summary.overpayments, Decimal("148.00"))
         self.assertEqual(summary.collections, Decimal("16828.74"))
@@ -126,6 +130,18 @@ class LedgerMathTests(unittest.TestCase):
         self.assertEqual(summary.collections, Decimal("125.10"))
         self.assertEqual(summary.credit_applied, Decimal("300"))
         self.assertEqual(summary.excluded_credit_receipts, Decimal(0))
+        self.assertTrue(summary.identities_hold())
+
+    def test_account_credit_overpayment_stays_visible(self):
+        summary = summarize_ledger([
+            entry(transaction_type="Overpayment", payment_type="Account Credit",
+                  overpayments="148.00", changeInAccountsReceivable="148.00",
+                  changeInCreditBalance="148.00"),
+        ])
+        self.assertEqual(summary.collections, Decimal("148.00"))
+        self.assertEqual(summary.unclassified, Decimal("148.00"))
+        self.assertEqual(summary.methods[0].name, "Account Credit")
+        self.assertEqual(summary.methods[0].destination, UNCLASSIFIED)
         self.assertTrue(summary.identities_hold())
 
     def test_blank_ledger_is_balanced(self):

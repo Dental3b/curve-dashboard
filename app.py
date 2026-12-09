@@ -471,7 +471,7 @@ st.subheader("Finanzas")
 prod_col, coll_col, saldo_col, proj_col = st.columns(4)
 prod_col.metric("Producción", f"${fin.production:,.2f}")
 coll_col.metric("Cobros", f"${fin.collections:,.2f}")
-saldo_col.metric("Saldo pendiente real", f"${fin.saldo:,.2f}")
+saldo_col.metric("Saldo pendiente real", f"${fin.positive_outstanding:,.2f}")
 proj_col.metric("Proyección producción", f"${month_projection:,.2f}")
 render_period_financials(st, fin)
 
@@ -483,6 +483,7 @@ compare = pd.DataFrame({
         "Ajustes",
         "Pagos aplicados",
         "Saldo pendiente real",
+        "Neto del periodo",
         "Producción / día",
         "Producción / paciente",
         "Días",
@@ -497,7 +498,8 @@ compare = pd.DataFrame({
         f"${fin.collections:,.2f}",
         f"${fin.credit_applied:,.2f}",
         f"${fin.adjustments_total:,.2f}",
-        f"${fin.payments_applied:,.2f}",
+        f"${fin.payments_on_this_production:,.2f}",
+        f"${fin.positive_outstanding:,.2f}",
         f"${fin.saldo:,.2f}",
         f"${prod_per_day:,.2f}",
         f"${prod_per_patient:,.2f}",
@@ -513,7 +515,8 @@ compare = pd.DataFrame({
         f"${prev_fin.collections:,.2f}",
         f"${prev_fin.credit_applied:,.2f}",
         f"${prev_fin.adjustments_total:,.2f}",
-        f"${prev_fin.payments_applied:,.2f}",
+        f"${prev_fin.payments_on_this_production:,.2f}",
+        f"${prev_fin.positive_outstanding:,.2f}",
         f"${prev_fin.saldo:,.2f}",
         f"${prev_prod_day:,.2f}",
         f"${prev_prod_pat:,.2f}",

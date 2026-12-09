@@ -184,6 +184,11 @@ class LedgerSummary:
     def adjustments_total(self) -> Decimal:
         return sum((line.amount for line in self.adjustments), Decimal(0))
 
+    @property
+    def payments_on_this_production(self) -> Decimal:
+        """Payments posted in the period that cover this period's production."""
+        return self.payments_applied - self.prior_payments
+
     def identities_hold(self) -> bool:
         adjustment_details = sum(
             (detail.amount for line in self.adjustments for detail in line.details),
@@ -194,6 +199,7 @@ class LedgerSummary:
         receipts = self.payments_applied + self.deposits + self.overpayments - self.payment_refunds - self.credit_refunds
         return (
             self.production - self.credit_applied - self.adjustments_total - self.payments_applied == self.saldo
+            and self.production - self.credit_applied - self.adjustments_total - self.payments_on_this_production == self.positive_outstanding
             and self.positive_outstanding - self.prior_payments == self.saldo
             and adjustment_details == self.adjustments_total
             and _details_total(self.production_details) == self.production
@@ -279,13 +285,11 @@ def summarize_ledger(entries: list[dict] | None) -> LedgerSummary:
         received = _received(entry)
         if received == 0:
             continue
-        method = payment_method_name(entry)
-        destination = method_destination(method)
-        detail = Detail(posted, patient_id, movement, method, received)
-        if destination == "credit":
-            excluded_credit_receipts += received
-        else:
-            method_groups[method].append(detail)
+        # Account Credit is not a bank rail. New money tagged that way stays
+        # visible as Sin clasificar instead of being dropped.
+        method_groups[payment_method_name(entry)].append(Detail(
+            posted, patient_id, movement, payment_method_name(entry), received,
+        ))
 
     credit_applied = -credit_signed
     adjustment_lines = tuple(
@@ -377,10 +381,10 @@ def reconciliation_rows(summary: LedgerSummary) -> list[dict[str, str]]:
             "Suma": "tipo",
         })
     rows.extend([
-        {"Concepto": "Pagos aplicados", "Importe": _text(-summary.payments_applied), "Suma": "si"},
-        {"Concepto": "Saldo pendiente real", "Importe": _text(summary.saldo), "Suma": "resultado"},
-        {"Concepto": "Aún debido de esta producción", "Importe": _text(summary.positive_outstanding), "Suma": "composicion"},
-        {"Concepto": "Pagos a saldo anterior", "Importe": _text(-summary.prior_payments), "Suma": "composicion"},
+        {"Concepto": "Pagos aplicados", "Importe": _text(-summary.payments_on_this_production), "Suma": "si"},
+        {"Concepto": "Saldo pendiente real", "Importe": _text(summary.positive_outstanding), "Suma": "resultado"},
+        {"Concepto": "Pagos a saldo anterior", "Importe": _text(-summary.prior_payments), "Suma": "puente"},
+        {"Concepto": "Pagos del periodo", "Importe": _text(-summary.payments_applied), "Suma": "puente"},
     ])
     return rows
 
@@ -406,16 +410,20 @@ def render_period_financials(st, summary: LedgerSummary) -> None:
         "Los renglones con punto suman Ajustes; no se restan otra vez."
     )
     recon = reconciliation_rows(summary)
+    shown = [row for row in recon if row["Suma"] != "puente"]
     st.dataframe(
-        [row for row in recon if row["Suma"] != "composicion"],
+        shown,
         use_container_width=True,
         hide_index=True,
         column_order=["Concepto", "Importe"],
-        height=min(520, 48 + 36 * len([row for row in recon if row["Suma"] != "composicion"])),
+        height=min(560, 48 + 36 * len(shown)),
     )
     st.caption(
-        "Saldo pendiente real = aún debido de esta producción − pagos a saldo anterior: "
-        f"{_text(summary.positive_outstanding)} − {_text(summary.prior_payments)} = {_text(summary.saldo)}."
+        "Pagos aplicados cubren la producción de este periodo. "
+        f"Pagos del periodo {_text(summary.payments_applied)} − pagos a saldo anterior "
+        f"{_text(summary.prior_payments)} = pagos aplicados {_text(summary.payments_on_this_production)}. "
+        f"Saldo pendiente real {_text(summary.positive_outstanding)} − pagos a saldo anterior "
+        f"{_text(summary.prior_payments)} = neto del periodo {_text(summary.saldo)}."
     )
     _details(st, "Producción", summary.production_details)
     _details(st, "Crédito aplicado", summary.credit_details)
@@ -423,7 +431,8 @@ def render_period_financials(st, summary: LedgerSummary) -> None:
         _details(st, f"Ajuste · {line.name}", line.details)
     if not summary.adjustments:
         _details(st, "Ajustes", ())
-    _details(st, "Pagos aplicados", summary.payment_details)
+    _applied_details(st, summary)
+    _details(st, "Pagos del periodo", summary.payment_details)
     owing = [row for row in summary.patients if row.balance > 0]
     prior = [row for row in summary.patients if row.balance < 0]
     _patient_details(st, "Aún debido de esta producción", owing)
@@ -464,12 +473,13 @@ def render_period_financials(st, summary: LedgerSummary) -> None:
     )
     if summary.overpayments != 0 or summary.deposits != 0 or summary.payment_refunds != 0:
         st.caption(
-            "Los cobros incluyen pagos aplicados "
+            "Los cobros incluyen pagos del periodo "
             f"({_text(summary.payments_applied)}), depósitos ({_text(summary.deposits)}) "
             f"y sobrepagos ({_text(summary.overpayments)}), menos reembolsos "
             f"({_text(summary.payment_refunds + summary.credit_refunds)}). "
-            "El movimiento de cuentas por cobrar de Curve es el saldo pendiente más los sobrepagos "
-            f"y reembolsos de pago ({_text(summary.accounts_receivable)})."
+            "El movimiento de cuentas por cobrar de Curve "
+            f"({_text(summary.accounts_receivable)}) es el neto del periodo "
+            f"({_text(summary.saldo)}) más los sobrepagos y reembolsos de pago."
         )
 
 
@@ -488,6 +498,34 @@ def _details(st, title: str, rows: tuple[Detail, ...]) -> None:
             },
         )
         st.caption(f"Suma del detalle: {_text(total)}")
+
+
+def _applied_details(st, summary: LedgerSummary) -> None:
+    rows = []
+    for row in summary.patients:
+        applied = row.payments + min(row.balance, Decimal(0))
+        if applied == 0:
+            continue
+        rows.append(row)
+    with st.expander(f"Detalle · Pagos aplicados · {_text(summary.payments_on_this_production)}"):
+        if not rows:
+            st.caption("Sin pagos aplicados a la producción de este periodo.")
+            return
+        st.dataframe(
+            [{
+                "ID paciente": row.patient_id,
+                "Pagos del periodo": _text(row.payments),
+                "Aplicado a esta producción": _text(row.payments + min(row.balance, Decimal(0))),
+                "Saldo": _text(row.balance),
+            } for row in rows],
+            use_container_width=True,
+            hide_index=True,
+            column_config={"ID paciente": st.column_config.TextColumn("ID paciente")},
+        )
+        st.caption(
+            "Cada renglón sale de los movimientos de ese paciente en el periodo. "
+            f"Suma aplicada: {_text(summary.payments_on_this_production)}."
+        )
 
 
 def _patient_details(st, title: str, rows: list[PatientBalance]) -> None:
