@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from whatsapp_webhook.funnel_report import COUNT_FIELDS, validate_report
+from whatsapp_webhook.region import funnel_region_decision
 
 ZONE = ZoneInfo('America/New_York')
 
@@ -111,6 +112,20 @@ def build_live_report(activity, appointments, ledger, items, now=None):
             other['message_count'] += row['message_count']
         else:
             people[identity] = row
+    # December 2026 campaign only. First messages before that month, and on or
+    # after 2027-01-01, are counted with no area-code filter.
+    excluded_nonlocal = 0
+    unclassified_december = 0
+    visible = {}
+    for identity, contact in people.items():
+        decision = funnel_region_decision(contact)
+        if decision == 'exclude':
+            excluded_nonlocal += 1
+            continue
+        if decision == 'unclassified':
+            unclassified_december += 1
+        visible[identity] = contact
+    people = visible
     counts = {key: 0 for key in COUNT_FIELDS}
     counts['pending_classification'] = 0
     counts['contacts'] = len(people)
@@ -156,5 +171,7 @@ def build_live_report(activity, appointments, ledger, items, now=None):
             counts['other_booking_outcome'] += 1
     report = {'schema_version': 2, 'start': activity['start'], 'end': activity['end'],
               'as_of': now.isoformat(), 'timezone': 'America/New_York',
-              'quality': 'minimum_verified', 'counts': counts}
+              'quality': 'minimum_verified', 'counts': counts,
+              'excluded_nonlocal': excluded_nonlocal,
+              'unclassified_december': unclassified_december}
     return validate_report(report)

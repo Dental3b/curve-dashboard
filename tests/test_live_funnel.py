@@ -126,6 +126,8 @@ class CaptureTest(unittest.TestCase):
         written=db.transaction.return_value.set.call_args_list[-1].args[1]
         self.assertEqual(written['day'],'2026-10-28');self.assertEqual(written['first_received_at'],NOW)
         self.assertEqual(written['last_received_at'],later);self.assertEqual(written['message_count'],2)
+        self.assertEqual(written['us_area_code'],'770');self.assertIs(written['region_classified'],True)
+        self.assertNotIn('17700000000',written.values())
 
 
 class LiveEndpointTest(unittest.TestCase):
@@ -161,6 +163,8 @@ class LiveEndpointTest(unittest.TestCase):
         self.assertEqual(r.json['contacts'][0]['message_count'],1)
         self.assertNotIn('7700000000',r.text)
         self.assertEqual(r.json['contacts'][0]['first_observed_at'],(NOW-timedelta(days=30)).isoformat())
+        self.assertIs(r.json['contacts'][0]['region_classified'],False)
+        self.assertIsNone(r.json['contacts'][0]['us_area_code'])
 
     def test_missing_capture_boundary_is_unavailable_not_empty(self):
         with patch.dict('os.environ',{'REPORT_API_TOKEN':'test','LIVE_CAPTURE_SINCE':''}),patch.object(webhook,'_firestore_client') as db:

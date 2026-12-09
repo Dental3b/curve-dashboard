@@ -23,6 +23,8 @@ import financials as _financials
 importlib.reload(_financials)
 import month_projection as _month_projection
 importlib.reload(_month_projection)
+import whatsapp_webhook.region as _whatsapp_region
+importlib.reload(_whatsapp_region)
 import whatsapp_webhook.funnel_report as _funnel_report
 importlib.reload(_funnel_report)
 import whatsapp_live as _whatsapp_live

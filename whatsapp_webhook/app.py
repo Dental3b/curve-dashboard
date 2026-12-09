@@ -12,6 +12,14 @@ from logic import contact_key, extract_first_messages, verify_signature
 from funnel_report import iso_date, validate_report
 from live_capture import inbound_events, remember_event, aggregate_contacts, ACTIVITY
 from ingest import IngestRejected, parse_capture_since, parse_events
+from region import (
+    ClassifyRejected,
+    clean_area_code,
+    parse_classify_payload,
+    region_fields,
+    region_kind,
+    resolve_region,
+)
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
@@ -29,16 +37,26 @@ def _required_env(name: str) -> str:
 def _remember_earliest_contact(db: Any, sender: str, first_seen: datetime, hash_secret: str) -> None:
     ref = db.collection(CONTACTS_COLLECTION).document(contact_key(sender, hash_secret))
     transaction = db.transaction()
+    region = region_fields(sender)
 
     @firestore.transactional
     def upsert(tx: Any) -> None:
         snapshot = ref.get(transaction=tx)
         if not snapshot.exists:
-            tx.set(ref, {"first_seen": first_seen})
+            tx.set(ref, {"first_seen": first_seen, **region})
             return
-        existing = (snapshot.to_dict() or {}).get("first_seen")
-        if existing is None or first_seen < existing:
-            tx.update(ref, {"first_seen": first_seen})
+        existing = snapshot.to_dict() or {}
+        updates: dict[str, Any] = {}
+        seen = existing.get("first_seen")
+        if seen is None or first_seen < seen:
+            updates["first_seen"] = first_seen
+        if region["region_classified"] is True and (
+            existing.get("region_classified") is not True
+            or clean_area_code(existing.get("us_area_code")) != region["us_area_code"]
+        ):
+            updates.update(region)
+        if updates:
+            tx.update(ref, updates)
 
     upsert(transaction)
 
@@ -128,7 +146,7 @@ def monthly_summary():
 @app.get("/privacy")
 def privacy_notice():
     return Response("""Dental 3B Dashboard — Privacy Notice
-Effective date: December 4, 2026
+Effective date: December 9, 2026
 
 Dental 3B operates this internal analytics integration to count unique
 people who contact the clinic through WhatsApp.
@@ -140,9 +158,14 @@ derived from the sender's WhatsApp identifier and the date and time of
 the earliest message it has received for that identifier. This
 identifier is pseudonymous, not anonymous.
 
-The counter does not store message text, names, media, or phone numbers
-in clear text. The original WhatsApp conversations and other clinic
-systems are separate from this counter and have their own records.
+The counter does not store message text, names, media, or full phone
+numbers. When a sender number is classified, the counter may store the
+three-digit US area code, or a mark that the number is not a US number,
+next to the coded identifier. The clinic may also submit numbers it
+already has so an existing coded record can be classified. Those numbers
+are hashed and are not stored. The original WhatsApp conversations and
+other clinic systems are separate from this counter and have their own
+records.
 
 The stored data is used to calculate aggregate contact statistics.
 Meta provides WhatsApp messaging, and Google Cloud hosts the integration
@@ -251,10 +274,17 @@ def live_contacts():
         contacts = aggregate_contacts(rows, candidates, _required_env("CONTACT_HASH_KEY"))
         db = _firestore_client()
         refs = [db.collection(CONTACTS_COLLECTION).document(row["key"]) for row in contacts]
-        earliest = {snap.id: (snap.to_dict() or {}).get("first_seen") for snap in db.get_all(refs)} if refs else {}
+        stored = {}
+        if refs:
+            for snap in db.get_all(refs):
+                stored[snap.id] = snap.to_dict() or {}
         for row in contacts:
-            first = earliest.get(row["key"])
+            meta = stored.get(row["key"]) or {}
+            first = meta.get("first_seen")
             row["first_observed_at"] = first.isoformat() if first else row["first_received_at"]
+            classified, area = resolve_region(meta, row)
+            row["region_classified"] = classified
+            row["us_area_code"] = area
         return jsonify({"start": start.isoformat(), "end": end.isoformat(),
                         "capture_since": stamp.isoformat(), "as_of": datetime.now(timezone.utc).isoformat(),
                         "contacts": contacts})
@@ -311,6 +341,73 @@ def ingest_events():
     except Exception as exc:
         app.logger.error("WhatsApp ingest processing failed: %s", type(exc).__name__)
         return jsonify({"error": "ingest unavailable"}), 503
+
+
+def _classify_response(batch, *, atlanta=0, us_other=0, international=0, not_found=0):
+    return {
+        "ok": True,
+        "dry_run": batch.dry_run,
+        "received": batch.received,
+        "invalid": batch.invalid,
+        "duplicate": batch.duplicate,
+        "not_found": not_found,
+        "classified": atlanta + us_other + international,
+        "atlanta": atlanta,
+        "us_other": us_other,
+        "international": international,
+    }
+
+
+@app.post("/api/classify-regions")
+def classify_regions():
+    """Store area codes on existing hashed contacts. Does not create contacts or keep numbers."""
+    expected = os.environ.get("INGEST_API_TOKEN", "").strip()
+    supplied = request.headers.get("Authorization", "").strip()
+    if not expected or not hmac.compare_digest(supplied, f"Bearer {expected}"):
+        return jsonify({"error": "unauthorized"}), 401
+    try:
+        batch = parse_classify_payload(request.get_json(silent=True))
+    except ClassifyRejected:
+        return jsonify({"error": "invalid request"}), 400
+    if not batch.phones:
+        return jsonify(_classify_response(batch))
+    try:
+        secret = _required_env("CONTACT_HASH_KEY")
+        db = _firestore_client()
+        keys = [contact_key(phone, secret) for phone in batch.phones]
+        refs = [db.collection(CONTACTS_COLLECTION).document(key) for key in keys]
+        found = {snap.id: snap for snap in db.get_all(refs)}
+        atlanta = us_other = international = not_found = 0
+        updates = []
+        for phone, key, ref in zip(batch.phones, keys, refs):
+            snap = found.get(key)
+            if snap is None or not snap.exists:
+                not_found += 1
+                continue
+            kind = region_kind(phone)
+            if kind == "atlanta":
+                atlanta += 1
+            elif kind == "us_other":
+                us_other += 1
+            else:
+                international += 1
+            updates.append((ref, region_fields(phone)))
+        if updates and not batch.dry_run:
+            writer = db.batch()
+            for ref, fields in updates:
+                writer.update(ref, fields)
+            writer.commit()
+        body = _classify_response(
+            batch, atlanta=atlanta, us_other=us_other, international=international, not_found=not_found,
+        )
+        app.logger.info(
+            "WA_CLASSIFY received=%s classified=%s not_found=%s invalid=%s dry_run=%s",
+            body["received"], body["classified"], not_found, body["invalid"], batch.dry_run,
+        )
+        return jsonify(body)
+    except Exception as exc:
+        app.logger.error("WhatsApp region classify failed: %s", type(exc).__name__)
+        return jsonify({"error": "classify unavailable"}), 503
 
 
 if __name__ == "__main__":
