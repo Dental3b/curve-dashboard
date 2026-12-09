@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from google.cloud import firestore
 from logic import contact_key
+from region import clean_area_code, region_fields
 
 ZONE = ZoneInfo('America/New_York')
 ACTIVITY = 'd3b_whatsapp_daily_activity'
@@ -48,6 +49,7 @@ def remember_event(db, sender, event_id, stamp, hash_secret):
             'first_received_at': min(data.get('first_received_at', stamp), stamp),
             'last_received_at': max(data.get('last_received_at', stamp), stamp),
             'message_count': int(data.get('message_count', 0)) + 1,
+            **region_fields(sender),
         })
         return True
 
@@ -81,5 +83,8 @@ def aggregate_contacts(rows, candidates, secret):
         dest['first_received_at'] = min(dest['first_received_at'], row['first_received_at'])
         dest['last_received_at'] = max(dest['last_received_at'], row['last_received_at'])
         dest['message_count'] += row['message_count']
+        if row.get('region_classified') is True and dest.get('region_classified') is not True:
+            dest['region_classified'] = True
+            dest['us_area_code'] = clean_area_code(row.get('us_area_code'))
     return [{**row, 'first_received_at': row['first_received_at'].isoformat(),
              'last_received_at': row['last_received_at'].isoformat()} for row in grouped.values()]

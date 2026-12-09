@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import logging
 from base64 import b64encode
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from whatsapp_webhook.funnel_report import report_rows, validate_report
+from whatsapp_webhook.region import DECEMBER_FILTER_END, DECEMBER_FILTER_START
 from whatsapp_live import fetch_live_contacts, build_live_report, LiveNotReady, stamp
 
 logger = logging.getLogger(__name__)
@@ -56,6 +57,31 @@ def load_live_curve(_api, instance, start, today, baseline_since):
     ledger = _api.get_ledger_entries(today.date().isoformat(), (today + timedelta(days=1)).date().isoformat(), max_pages=100)
     items = _api.get_appointment_items(today.date().isoformat(), (today + timedelta(days=1)).date().isoformat())
     return changed, appointments, ledger, items
+
+
+def _overlaps_december_window(start_date: date, end_date: date) -> bool:
+    return not (end_date < DECEMBER_FILTER_START or start_date > DECEMBER_FILTER_END)
+
+
+def exclusion_captions(report: dict, start_date: date, end_date: date) -> list[str]:
+    """Owner-facing notes for the December 2026 area-code filter."""
+    lines = []
+    excluded = report.get("excluded_nonlocal")
+    count = excluded if isinstance(excluded, int) and excluded >= 0 else 0
+    if _overlaps_december_window(start_date, end_date) or count > 0:
+        noun = "contacto" if count == 1 else "contactos"
+        verb = "excluido" if count == 1 else "excluidos"
+        if _overlaps_december_window(start_date, end_date):
+            lines.append(f"{count} {noun} de fuera de Atlanta {verb} este mes")
+        else:
+            lines.append(f"{count} {noun} de fuera de Atlanta {verb} (primer mensaje en diciembre 2026)")
+    pending = report.get("unclassified_december")
+    if isinstance(pending, int) and pending > 0:
+        if pending == 1:
+            lines.append("1 contacto de diciembre 2026 sigue sin código de área y todavía se cuenta.")
+        else:
+            lines.append(f"{pending} contactos de diciembre 2026 siguen sin código de área y todavía se cuentan.")
+    return lines
 
 
 def render_whatsapp_funnel(st, secret, start_date, end_date, api=None):
@@ -135,6 +161,8 @@ def render_whatsapp_funnel(st, secret, start_date, end_date, api=None):
             return
         report = build_live_report(activity, appointments, ledger, items, now=now)
         st.dataframe(report_rows(report), use_container_width=True, hide_index=True)
+        for line in exclusion_captions(report, start_date, end_date):
+            st.caption(line)
         st.caption(f"Updated {now:%b %d, %Y %I:%M:%S %p} · Atlanta time · Refreshes every 60 seconds while open.")
         st.caption("WhatsApp activity is captured in the cloud even when this dashboard is closed. Today’s Curve records refresh every 60 seconds while open; older records are rechecked hourly.")
         if datetime.combine(start_date, datetime.min.time(), tzinfo=ZoneInfo("America/New_York")) < since:

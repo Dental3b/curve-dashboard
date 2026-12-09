@@ -35,7 +35,9 @@ def validate_report(report: dict) -> dict:
     if not isinstance(report, dict):
         raise ValueError("Report must be an object")
     allowed = {"schema_version", "start", "end", "as_of", "timezone", "quality", "counts"}
-    if set(report) != allowed or report["schema_version"] not in (1, 2):
+    optional = {"excluded_nonlocal", "unclassified_december"}
+    keys = set(report)
+    if not allowed <= keys or not keys <= allowed | optional or report["schema_version"] not in (1, 2):
         raise ValueError("Unsupported aggregate report schema")
     start, end = iso_date(report["start"]), iso_date(report["end"])
     if start > end:
@@ -70,6 +72,15 @@ def validate_report(report: dict) -> dict:
         if parent_count is not None:
             if sum(known) > parent_count or (len(known) == len(children) and sum(known) != parent_count):
                 raise ValueError("Funnel categories do not reconcile")
+    for key in ("excluded_nonlocal", "unclassified_december"):
+        if key not in report:
+            continue
+        value = report[key]
+        if type(value) is not int or value < 0:
+            raise ValueError("Exclusion counts must be nonnegative integers")
+    unclassified = report.get("unclassified_december")
+    if unclassified is not None and counts["contacts"] is not None and unclassified > counts["contacts"]:
+        raise ValueError("Unclassified count exceeds contacts")
     return report
 
 
