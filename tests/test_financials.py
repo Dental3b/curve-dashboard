@@ -1,7 +1,15 @@
 import unittest
 from decimal import Decimal
 
-from financials import BANK, PENDING, UNCLASSIFIED, summarize_ledger, summary_rows
+from financials import (
+    BANK,
+    PENDING,
+    UNCLASSIFIED,
+    month_projection_rows,
+    summarize_ledger,
+    summary_rows,
+)
+from month_projection import projected_collections, projected_total
 
 
 def entry(**calculations):
@@ -83,6 +91,7 @@ class LedgerMathTests(unittest.TestCase):
         self.assertEqual(summary.pending_deposit, Decimal("2918.00"))
         self.assertEqual(summary.bank, Decimal("13910.74"))
         self.assertEqual(summary.unclassified, Decimal("0.00"))
+        self.assertNotIn("Unclassified", [row["Item"] for row in summary_rows(summary)])
         self.assertEqual(
             summary.bank + summary.pending_deposit + summary.unclassified,
             summary.collections,
@@ -174,15 +183,46 @@ class LedgerMathTests(unittest.TestCase):
         self.assertEqual(summary.collections, Decimal("16828.74"))
         self.assertEqual(summary.bank, Decimal("13781.89"))
         self.assertEqual(summary.pending_deposit, Decimal("2898.85"))
+        self.assertEqual(summary.unclassified, Decimal("148.00"))
+        self.assertEqual(
+            summary.bank + summary.pending_deposit + summary.unclassified,
+            summary.collections,
+        )
+        self.assertEqual(
+            Decimal("13781.89") + Decimal("2898.85") + Decimal("148.00"),
+            Decimal("16828.74"),
+        )
         self.assertTrue(summary.identities_hold())
-        labels = [row["Item"] for row in summary_rows(summary)]
+        labels = [row["Item"].replace("\u00a0", "").strip() for row in summary_rows(summary)]
         self.assertEqual(labels, [
             "Production",
             "Collected",
-            "Deposited to bank (cards, Cherry, CareCredit, Zelle)",
-            "Cash to deposit",
+            "↳ Deposited to bank (cards, Cherry, CareCredit, Zelle)",
+            "↳ Cash to deposit",
+            "↳ Unclassified",
             "Outstanding balance",
         ])
+        self.assertTrue(all(row["Item"].startswith("\u00a0") for row in summary_rows(summary)[2:5]))
+
+    def test_december_projection_adds_booked_treatment(self):
+        # December 2026 so far, plus treatment still on the book.
+        production = Decimal("19122.99")
+        collected = Decimal("16828.74")
+        scheduled = Decimal("8000.00")
+        projected_production = projected_total(production, scheduled)
+        projected_collected = projected_collections(collected, production, scheduled)
+        self.assertEqual(projected_production, production + scheduled)
+        self.assertGreater(projected_collected, collected)
+        self.assertLessEqual(projected_collected, collected + scheduled)
+        rows = month_projection_rows(
+            production, collected, scheduled, projected_production, projected_collected,
+        )
+        self.assertEqual([row["Month projection"] for row in rows], ["Production", "Collected"])
+        self.assertEqual(rows[0]["Projected month"], "$27,122.99")
+        so_far = Decimal(rows[1]["So far"].replace("$", "").replace(",", ""))
+        from_booked = Decimal(rows[1]["Booked rest of month"].replace("$", "").replace(",", "").replace("−", "-"))
+        projected = Decimal(rows[1]["Projected month"].replace("$", "").replace(",", ""))
+        self.assertEqual(so_far + from_booked, projected)
 
     def test_blank_ledger_is_balanced(self):
         summary = summarize_ledger([])
