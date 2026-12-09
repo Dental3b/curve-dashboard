@@ -19,6 +19,8 @@ import importlib
 
 import curve_api as _curve_api
 importlib.reload(_curve_api)
+import financials as _financials
+importlib.reload(_financials)
 import month_projection as _month_projection
 importlib.reload(_month_projection)
 import whatsapp_webhook.funnel_report as _funnel_report
@@ -29,6 +31,7 @@ import whatsapp_funnel as _whatsapp_funnel
 importlib.reload(_whatsapp_funnel)
 
 from curve_api import CurveAPI, IncompletePagination, _get_secret
+from financials import render_period_financials, summarize_ledger
 from month_projection import (
     active_appointment_ids,
     appointment_ids,
@@ -457,53 +460,76 @@ st.dataframe(scorecard, use_container_width=True, hide_index=True, height=380)
 active_appt_ids = active_appointment_ids(future_appts)
 active_items = filter_active_scheduled_items(future_items, active_appt_ids)
 scheduled_total = sum_scheduled(active_items)
-month_projection = projected_total(production, scheduled_total)
-collections_projection = projected_collections(payments, production, scheduled_total)
+fin = summarize_ledger(ledger)
+prev_fin = summarize_ledger(prev_ledger)
+prev_full_fin = summarize_ledger(prev_full_ledger)
+month_projection = projected_total(fin.production, scheduled_total)
+collections_projection = projected_collections(fin.collections, fin.production, scheduled_total)
 
 st.markdown("---")
-st.subheader("Financials")
-prod_col, sched_col, proj_col, coll_proj_col = st.columns(4)
-prod_col.metric("Production MTD (done)", f"${production:,.2f}")
-sched_col.metric("Scheduled rest of month (already booked)", f"${scheduled_total:,.2f}")
-proj_col.metric("Month projection · production (done + scheduled)", f"${month_projection:,.2f}")
-coll_proj_col.metric("Month projection · collections", f"${collections_projection:,.2f}")
+st.subheader("Finanzas")
+prod_col, coll_col, saldo_col, proj_col = st.columns(4)
+prod_col.metric("Producción", f"${fin.production:,.2f}")
+coll_col.metric("Cobros", f"${fin.collections:,.2f}")
+saldo_col.metric("Saldo pendiente real", f"${fin.saldo:,.2f}")
+proj_col.metric("Proyección producción", f"${month_projection:,.2f}")
+render_period_financials(st, fin)
 
-fin_scorecard = pd.DataFrame({
-    "KPI": [
-        "Adjusted Production",
-        "Collections (Payments)",
-        "Production / Day",
-        "Production / Patient",
-        "Days in range",
-        "Scheduled (rest of month)",
-        "Month projection (production)",
-        "Month projection (collections)",
+compare = pd.DataFrame({
+    "Concepto": [
+        "Producción",
+        "Cobros",
+        "Crédito aplicado",
+        "Ajustes",
+        "Pagos aplicados",
+        "Saldo pendiente real",
+        "Producción / día",
+        "Producción / paciente",
+        "Días",
+        "Agendado (resto del mes)",
+        "Proyección del mes (producción)",
+        "Proyección del mes (cobros)",
+        "Mes anterior completo · producción",
+        "Mes anterior completo · cobros",
     ],
     curr_label: [
-        f"${production:,.2f}",
-        f"${payments:,.2f} ({coll_ratio:.1f}%)",
+        f"${fin.production:,.2f}",
+        f"${fin.collections:,.2f}",
+        f"${fin.credit_applied:,.2f}",
+        f"${fin.adjustments_total:,.2f}",
+        f"${fin.payments_applied:,.2f}",
+        f"${fin.saldo:,.2f}",
         f"${prod_per_day:,.2f}",
         f"${prod_per_patient:,.2f}",
         str(days_in_range),
         f"${scheduled_total:,.2f}",
         f"${month_projection:,.2f}",
         f"${collections_projection:,.2f}",
+        "—",
+        "—",
     ],
     prev_label: [
-        f"${prev_production:,.2f}",
-        f"${prev_payments:,.2f} ({prev_coll_ratio:.1f}%)",
+        f"${prev_fin.production:,.2f}",
+        f"${prev_fin.collections:,.2f}",
+        f"${prev_fin.credit_applied:,.2f}",
+        f"${prev_fin.adjustments_total:,.2f}",
+        f"${prev_fin.payments_applied:,.2f}",
+        f"${prev_fin.saldo:,.2f}",
         f"${prev_prod_day:,.2f}",
         f"${prev_prod_pat:,.2f}",
         str(prev_days),
         "—",
-        f"${prev_full_production:,.2f}",
-        f"${prev_full_payments:,.2f}",
+        "—",
+        "—",
+        f"${prev_full_fin.production:,.2f}",
+        f"${prev_full_fin.collections:,.2f}",
     ],
 })
-st.dataframe(fin_scorecard, use_container_width=True, hide_index=True, height=340)
+st.dataframe(compare, use_container_width=True, hide_index=True, height=560)
 st.caption(
-    "Month projection (production) = Production MTD + scheduled rest of month. "
-    "Month projection (collections) = Collections MTD + scheduled × (Collections MTD ÷ Adjusted Production MTD), with that rate clamped to 0–100%."
+    "Proyección de producción = producción del periodo + lo agendado que falta en el mes. "
+    "Proyección de cobros = cobros del periodo + lo agendado × (cobros ÷ producción), con esa tasa entre 0% y 100%. "
+    f"La columna {prev_label} compara los mismos días del mes anterior."
 )
 
 # ---------------------------------------------------------------------------
@@ -667,19 +693,7 @@ try:
 except Exception:
     ar_ledger = ledger
 if ar_ledger:
-    from collections import defaultdict
-    prod_by_pat = defaultdict(lambda: Decimal(0))
-    paid_by_pat = defaultdict(lambda: Decimal(0))
-    adj_by_pat = defaultdict(lambda: Decimal(0))
-    for e in ar_ledger:
-        pid = str(e.get("patientId") or "")
-        if not pid:
-            continue
-        calc = e.get("calculations") or {}
-        prod_by_pat[pid] += Decimal(str(calc.get("production") or 0))
-        paid_by_pat[pid] += Decimal(str(calc.get("payments") or 0))
-        if e.get("transactionType") == "Adjustment":
-            adj_by_pat[pid] += abs(Decimal(str(e.get("amount") or 0)))
+    ar_fin = summarize_ledger(ar_ledger)
     # Appointments in next 30 days
     try:
         next_30_end = (end_date + timedelta(days=30)).isoformat()
@@ -722,34 +736,32 @@ if ar_ledger:
             if pid and row.get("bucket") == "Completed":
                 past_count_by_pat[pid] = past_count_by_pat.get(pid, 0) + 1
     pending_rows = []
-    # Get patient names
+    # Names only for patients who still owe after credit and adjustments.
     patient_names = {}
-    for pid in set(prod_by_pat.keys()) | set(paid_by_pat.keys()):
-        if prod_by_pat[pid] - paid_by_pat[pid] > 0:
-            try:
-                p = get_api()._get(f"patient/{pid}", cheetah=True)
-                patient_names[pid] = f"{p.get('firstName','')} {p.get('lastName','')}".strip()
-            except Exception:
-                patient_names[pid] = ""
-    for pid in set(prod_by_pat.keys()) | set(paid_by_pat.keys()):
-        prod = prod_by_pat[pid]
-        paid = paid_by_pat[pid]
-        adj = adj_by_pat.get(pid, Decimal(0))
-        balance = prod - paid - adj
-        if balance > 0:
-            next_appt = future_appt_by_pat.get(pid, "—")
-            next_sort = future_appt_sort.get(pid, "9999")
-            pending_rows.append({
-                "Patient ID": pid,
-                "Name": patient_names.get(pid, ""),
-                "Production": f"${prod:,.2f}",
-                "Paid": f"${paid:,.2f}",
-                "Adj": f"${adj:,.2f}",
-                "Balance": f"${balance:,.2f}",
-                "Visits left": str(future_count_by_pat.get(pid, 0)),
-                "Next appointment": next_appt,
-                "_sort": next_sort,
-            })
+    owing = [row for row in ar_fin.patients if row.balance > 0 and row.patient_id]
+    for row in owing:
+        pid = row.patient_id
+        try:
+            p = get_api()._get(f"patient/{pid}", cheetah=True)
+            patient_names[pid] = f"{p.get('firstName','')} {p.get('lastName','')}".strip()
+        except Exception:
+            patient_names[pid] = ""
+    for row in owing:
+        pid = row.patient_id
+        next_appt = future_appt_by_pat.get(pid, "—")
+        next_sort = future_appt_sort.get(pid, "9999")
+        pending_rows.append({
+            "Patient ID": pid,
+            "Name": patient_names.get(pid, ""),
+            "Production": f"${row.production:,.2f}",
+            "Paid": f"${row.payments:,.2f}",
+            "Credit": f"${row.credit_applied:,.2f}",
+            "Adj": f"${row.adjustments:,.2f}",
+            "Balance": f"${row.balance:,.2f}",
+            "Visits left": str(future_count_by_pat.get(pid, 0)),
+            "Next appointment": next_appt,
+            "_sort": next_sort,
+        })
     if pending_rows:
         pending_rows.sort(key=lambda r: r.get("_sort", "9999"))
         for r in pending_rows:
@@ -769,7 +781,7 @@ if ar_ledger:
             "Patient ID": "", "Name": f"TOTAL · {len(other_rows)} patients",
             "Visits left": "", "Next appointment": "",
         }
-        for column in ("Production", "Paid", "Adj", "Balance"):
+        for column in ("Production", "Paid", "Credit", "Adj", "Balance"):
             amount = sum(
                 (Decimal(r[column].replace("$", "").replace(",", "")) for r in other_rows),
                 Decimal(0),
@@ -781,7 +793,7 @@ if ar_ledger:
             use_container_width=True,
             hide_index=True,
             height=min(600, 40 + 35 * len(regular_display)),
-            column_order=["Patient ID", "Name", "Production", "Paid", "Adj",
+            column_order=["Patient ID", "Name", "Production", "Paid", "Credit", "Adj",
                           "Balance", "Visits left", "Next appointment"],
             column_config={
                 "Patient ID": st.column_config.TextColumn("ID"),
@@ -831,22 +843,13 @@ if ar_ledger:
             st.caption(f"Missed Appointment: {len(missed_rows)} patients · ${missed_total:,.2f}")
             st.caption(f"**Total: {len(pending_rows)} patients · ${total_pending:,.2f}**")
         with col2:
-            adj_by_type = {}
-            for e in ar_ledger:
-                if e.get("transactionType") == "Adjustment":
-                    t = e.get("adjustmentType") or "Other"
-                    pid = str(e.get("patientId") or "")
-                    if t not in adj_by_type:
-                        adj_by_type[t] = {"patients": set(), "amount": Decimal(0)}
-                    adj_by_type[t]["patients"].add(pid)
-                    adj_by_type[t]["amount"] += abs(Decimal(str(e.get("amount") or 0)))
-            total_adj = sum(d["amount"] for d in adj_by_type.values())
-            total_prod = sum(prod_by_pat.values())
+            total_adj = ar_fin.adjustments_total
+            total_prod = ar_fin.production
             adj_pct = float(total_adj) / float(total_prod) * 100 if total_prod else 0
-            for t, d in sorted(adj_by_type.items(), key=lambda x: -x[1]["amount"]):
-                st.caption(f"{t}: {len(d['patients'])} patients · ${d['amount']:,.0f}")
-            total_patients = len(set().union(*[d["patients"] for d in adj_by_type.values()])) if adj_by_type else 0
-            st.caption(f"**Write-offs: {total_patients} patients · ${total_adj:,.2f} ({adj_pct:.1f}%)**")
+            for line in ar_fin.adjustments:
+                st.caption(f"{line.name}: {line.patients} patients · ${line.amount:,.2f}")
+            total_patients = len({row.patient_id for row in ar_fin.patients if row.adjustments and row.patient_id})
+            st.caption(f"**Ajustes: {total_patients} patients · ${total_adj:,.2f} ({adj_pct:.1f}%)**")
         # Pie chart
         if with_appt_total > 0 or no_appt_total > 0 or missed_total > 0:
             import plotly.express as px
@@ -865,6 +868,6 @@ else:
     st.info("No ledger data.")
 
 st.markdown("---")
-st.caption("Data from Curve Hero API. Production and payments from ledger entries. $49 = new patient fee invoices.")
+st.caption("Datos de Curve Hero, solo lectura. La conciliación usa calculations del ledger, no el amount de partida doble. $49 = factura de paciente nuevo.")
 
 

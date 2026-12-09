@@ -17,327 +17,61 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install requests cryptography
-      - name: Read-only ledger aggregates, encrypted
+      - run: pip install requests
+      - name: Reconcile 1-8 Dec 2026 aggregates
         env:
           CURVE_CLIENT_ID: ${{ secrets.CURVE_CLIENT_ID }}
           CURVE_CLIENT_SECRET: ${{ secrets.CURVE_CLIENT_SECRET }}
           CURVE_INSTANCE: ${{ secrets.CURVE_INSTANCE }}
         run: |
           python - <<'PY'
-          import base64, json, os, sys
-          from collections import defaultdict
-          from decimal import Decimal, InvalidOperation
-          from cryptography.hazmat.primitives import serialization, hashes
-          from cryptography.hazmat.primitives.asymmetric import padding
-          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
           from curve_api import CurveAPI
+          from financials import summarize_ledger
 
-          PUBLIC_KEY = "\n".join(line.strip() for line in """
-          -----BEGIN PUBLIC KEY-----
-          MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqOZnSp/PSpzdybWnMWeJ
-          FNxVIscgPRrpYMp6vjxcFLRyBXLm6ad5tGXOIUzI3kDBZ25isAKTwsPaxRmmwJ15
-          cEXkMGVCv0mPVprtGPHf9owEpbbcSMjAvDVCPjeb74sCAji2xHeGSphbAHo6cqlq
-          WrH8FpvPKp7dPay8TJROQ5wfc5w8XAXbQHh7yv7+6kvGKpueBVRo1O6mutNtc5gN
-          azM5C29Ue9owPwPbd+anOnOH50S5t+qVZbPj9hHkEhkeqDTxxj9D+YlB2n8CH4rz
-          bQe8DXNrenuRrsnHCCKocGKD1j+6NTYvfcIeMmtw/MBoqpFO68jAD00HKMA/x94X
-          XQIDAQAB
-          -----END PUBLIC KEY-----
-          """.splitlines() if line.strip())
-
-          def seal(data):
-              key = AESGCM.generate_key(bit_length=256)
-              nonce = os.urandom(12)
-              raw = json.dumps(data, default=str).encode()
-              cipher = AESGCM(key).encrypt(nonce, raw, None)
-              pub = serialization.load_pem_public_key(PUBLIC_KEY.encode())
-              wrapped = pub.encrypt(
-                  key,
-                  padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
-              )
-              payload = {k: base64.b64encode(v).decode() for k, v in {"key": wrapped, "nonce": nonce, "data": cipher}.items()}
-              print("ENCRYPTED_PROBE=" + base64.b64encode(json.dumps(payload).encode()).decode())
-
-          def dec(value):
-              if value is None or value == "":
-                  return Decimal(0)
-              try:
-                  number = Decimal(str(value))
-              except (InvalidOperation, ValueError):
-                  return Decimal(0)
-              if not number.is_finite():
-                  return Decimal(0)
-              return number
-
-          def merge_shape(shapes):
-              dicts = [s for s in shapes if isinstance(s, dict)]
-              lists = [s for s in shapes if isinstance(s, list)]
-              scalars = sorted({s for s in shapes if not isinstance(s, (dict, list))})
-              out = {}
-              if dicts:
-                  keys = set().union(*(d.keys() for d in dicts))
-                  out["dict"] = {k: merge_shape([d[k] for d in dicts if k in d]) for k in sorted(keys)}
-              if lists:
-                  inner = []
-                  for item in lists:
-                      inner.extend(item)
-                  out["list"] = merge_shape(inner) if inner else "empty"
-              if scalars:
-                  out["scalar"] = scalars
-              if len(out) == 1 and "scalar" in out:
-                  return out["scalar"]
-              return out
-
-          def shape(value):
-              if isinstance(value, dict):
-                  return {k: shape(v) for k, v in value.items()}
-              if isinstance(value, list):
-                  return [shape(value[0])] if value else []
-              return type(value).__name__
-
-          CALC_KEYS = (
-              "production", "adjustedProduction", "adjustments", "payments", "deposits",
-              "overpayments", "paymentRefunds", "creditRefunds", "paymentsFromAccountCredit",
-              "totalPayments", "changeInAccountsReceivable", "changeInCreditBalance",
-          )
-
-          def fetch_ledger(api, start, end):
-              params = {"startDate": start, "endDate": end}
-              data = api._get("ledger_entry", params, cheetah=True)
-              objects = list(data.get("objects") or [])
-              pages = 1
-              while data.get("meta", {}).get("next") and pages < 100:
-                  pages += 1
-                  next_path = data["meta"]["next"]
-                  if next_path.startswith("/cheetah/"):
-                      next_path = next_path[len("/cheetah/"):]
-                  elif next_path.startswith("cheetah/"):
-                      next_path = next_path[len("cheetah/"):]
-                  elif next_path.startswith("/"):
-                      next_path = next_path.lstrip("/")
-                  data = api._get(next_path, cheetah=True)
-                  objects.extend(data.get("objects") or [])
-              return objects, bool(data.get("meta", {}).get("next")), pages
-
-          def label_of(value):
-              if value is None:
-                  return None
-              if isinstance(value, str):
-                  text = " ".join(value.split())
-                  return text[:80]
-              if isinstance(value, dict):
-                  for key in ("name", "description", "label", "type", "kind", "title"):
-                      if isinstance(value.get(key), str) and value.get(key).strip():
-                          return " ".join(value[key].split())[:80]
-                  return "object:" + ",".join(sorted(value.keys())[:12])
-              if isinstance(value, (int, float, Decimal)):
-                  return None
-              return type(value).__name__
-
-          TYPE_KEYS = {
-              "transactionType", "adjustmentType", "paymentType", "paymentMethod",
-              "type", "method", "kind", "tenderType", "payment_type", "paymentMethodType",
-          }
-
-          def walk_types(value, path, found):
-              if isinstance(value, dict):
-                  for key, item in value.items():
-                      next_path = f"{path}.{key}" if path else key
-                      if key in TYPE_KEYS or "type" in key.lower() or "method" in key.lower() or "tender" in key.lower():
-                          label = label_of(item)
-                          if label:
-                              found[next_path][label] += 1
-                      walk_types(item, next_path, found)
-              elif isinstance(value, list):
-                  for item in value[:30]:
-                      walk_types(item, path + "[]", found)
-
-          def summarize(entries):
-              sums = defaultdict(lambda: Decimal(0))
-              nonzero = defaultdict(int)
-              by_patient = defaultdict(lambda: defaultdict(lambda: Decimal(0)))
-              type_counts = defaultdict(lambda: defaultdict(int))
-              amount_by_type = defaultdict(lambda: Decimal(0))
-              adj_rows = defaultdict(lambda: {"count": 0, "amount": Decimal(0), "calc": Decimal(0), "abs_amount": Decimal(0)})
-              patterns = defaultdict(int)
-              identities = defaultdict(lambda: Decimal(0))
-              for entry in entries:
-                  calc = entry.get("calculations") or {}
-                  pid = str(entry.get("patientId") or "")
-                  flags = []
-                  for key in CALC_KEYS:
-                      amount = dec(calc.get(key))
-                      sums[key] += amount
-                      by_patient[pid][key] += amount
-                      if amount != 0:
-                          nonzero[key] += 1
-                          flags.append(key)
-                  patterns["+".join(flags) or "(zeros)"] += 1
-                  tx = label_of(entry.get("transactionType")) or "(none)"
-                  type_counts["transactionType"][tx] += 1
-                  amount_by_type[tx] += dec(entry.get("amount"))
-                  if tx == "Adjustment" or dec(calc.get("adjustments")) != 0:
-                      name = label_of(entry.get("adjustmentType")) or "(none)"
-                      row = adj_rows[name]
-                      row["count"] += 1
-                      row["amount"] += dec(entry.get("amount"))
-                      row["abs_amount"] += abs(dec(entry.get("amount")))
-                      row["calc"] += dec(calc.get("adjustments"))
-                  walk_types(entry, "", type_counts)
-                  production = dec(calc.get("production"))
-                  adjusted = dec(calc.get("adjustedProduction"))
-                  adjustments = dec(calc.get("adjustments"))
-                  payments = dec(calc.get("payments"))
-                  credit = dec(calc.get("paymentsFromAccountCredit"))
-                  total_payments = dec(calc.get("totalPayments"))
-                  deposits = dec(calc.get("deposits"))
-                  over = dec(calc.get("overpayments"))
-                  refunds = dec(calc.get("paymentRefunds"))
-                  credit_refunds = dec(calc.get("creditRefunds"))
-                  ar = dec(calc.get("changeInAccountsReceivable"))
-                  credit_balance = dec(calc.get("changeInCreditBalance"))
-                  candidates = {
-                      "ar-prod-adj-pay-credit": ar - (production + adjustments - payments - credit),
-                      "ar-prod-pay-credit": ar - (production - payments - credit),
-                      "ar-adjusted-pay-credit": ar - (adjusted - payments - credit),
-                      "ar-adjusted-totalPayments": ar - (adjusted - total_payments),
-                      "ar-prod-payments-totalPayments": ar - (production - payments - total_payments),
-                      "creditBal-deposits-credit-over-creditRefund": credit_balance - (deposits + over - credit - credit_refunds),
-                      "creditBal-deposits-credit": credit_balance - (deposits - credit),
-                      "total-payments-credit": total_payments - (payments + credit),
-                      "total-credit-only": total_payments - credit,
-                      "adjusted-prod-adj": adjusted - (production + adjustments),
-                      "adjusted-prod-plus-abs-mismatch": adjusted - production,
-                  }
-                  for name, residual in candidates.items():
-                      identities[name] += residual
-              formulas = {}
-              def finish(name, values):
-                  positive = [v for v in values if v > 0]
-                  negative = [v for v in values if v < 0]
-                  formulas[name] = {
-                      "patients_positive": len(positive),
-                      "patients_negative": len(negative),
-                      "sum_positive": sum(positive, Decimal(0)),
-                      "sum_negative": sum(negative, Decimal(0)),
-                      "net": sum(values, Decimal(0)),
-                  }
-              prod_vals, pay_vals, credit_vals, dep_vals = [], [], [], []
-              outstanding = {k: [] for k in (
-                  "prod-pay-credit-adjcalc",
-                  "prod-pay-credit-absamount",
-                  "adjusted-pay-credit",
-                  "prod-pay-credit",
-                  "ar-positive-only",
-              )}
-              for pid, row in by_patient.items():
-                  production = row["production"]
-                  payments = row["payments"]
-                  credit = row["paymentsFromAccountCredit"]
-                  deposits = row["deposits"]
-                  adjustments = row["adjustments"]
-                  # amount sign collected separately below
-                  prod_vals.append(production)
-                  pay_vals.append(payments)
-                  credit_vals.append(credit)
-                  dep_vals.append(deposits)
-              # second pass for adjustment amount by patient
-              adj_amount = defaultdict(lambda: Decimal(0))
-              for entry in entries:
-                  if (label_of(entry.get("transactionType")) or "") == "Adjustment":
-                      adj_amount[str(entry.get("patientId") or "")] += dec(entry.get("amount"))
-              for pid, row in by_patient.items():
-                  production = row["production"]
-                  payments = row["payments"]
-                  credit = row["paymentsFromAccountCredit"]
-                  adjustments = row["adjustments"]
-                  signed_adj = adj_amount[pid]
-                  outstanding["prod-pay-credit-adjcalc"].append(production - payments - credit - adjustments)
-                  outstanding["prod-pay-credit-absamount"].append(production - payments - credit - abs(signed_adj))
-                  outstanding["adjusted-pay-credit"].append(row["adjustedProduction"] - payments - credit)
-                  outstanding["prod-pay-credit"].append(production - payments - credit)
-                  outstanding["ar-positive-only"].append(row["changeInAccountsReceivable"])
-              for name, values in outstanding.items():
-                  finish(name, values)
-              # Payments that do not reduce this period's production, patient by patient.
-              unapplied = Decimal(0)
-              applied = Decimal(0)
-              real_outstanding = Decimal(0)
-              real_patients = 0
-              for pid, row in by_patient.items():
-                  production = row["production"]
-                  credit = row["paymentsFromAccountCredit"]
-                  # Prefer the adjustments calculation; fall back is recorded separately.
-                  reduction = row["adjustments"]
-                  room = production - credit - reduction
-                  pay = row["payments"]
-                  used = min(pay, room) if room > 0 else Decimal(0)
-                  if used < 0:
-                      used = Decimal(0)
-                  applied += used
-                  unapplied += pay - used
-                  balance = room - used
-                  if balance > 0:
-                      real_outstanding += balance
-                      real_patients += 1
-              return {
-                  "entries": len(entries),
-                  "patients": len(by_patient),
-                  "sums": {k: str(sums[k]) for k in CALC_KEYS},
-                  "nonzero_entries": dict(nonzero),
-                  "transaction_counts": dict(type_counts["transactionType"]),
-                  "amount_by_transactionType": {k: str(v) for k, v in amount_by_type.items()},
-                  "adjustments_by_type": {
-                      k: {kk: (str(vv) if isinstance(vv, Decimal) else vv) for kk, vv in row.items()}
-                      for k, row in adj_rows.items()
-                  },
-                  "type_fields": {k: dict(v) for k, v in type_counts.items() if k != "transactionType"},
-                  "pattern_counts": dict(patterns),
-                  "identity_residuals": {k: str(v) for k, v in identities.items()},
-                  "patient_formulas": formulas,
-                  "applied_payments": str(applied),
-                  "unapplied_payments": str(unapplied),
-                  "real_outstanding_if_adj_calc_reduces": str(real_outstanding),
-                  "real_outstanding_patients": real_patients,
-                  "shape": merge_shape([shape(e) for e in entries[:400]]),
-              }
-
-          def probe_catalogs(api):
-              catalogs = {}
-              paths = (
-                  ("cheetah", "payment_type"),
-                  ("cheetah", "payment_method"),
-                  ("cheetah", "adjustment_type"),
-                  ("cheetah", "transaction_type"),
-                  ("api", "payment_type"),
-                  ("api", "payment_method"),
-              )
-              for kind, path in paths:
-                  try:
-                      data = api._get(path, cheetah=(kind == "cheetah"))
-                  except Exception as exc:
-                      catalogs[f"{kind}:{path}"] = type(exc).__name__
-                      continue
-                  rows = data if isinstance(data, list) else (data.get("objects") or data.get("data") or [])
-                  names = []
-                  if isinstance(rows, list):
-                      for row in rows:
-                          if isinstance(row, dict):
-                              names.append(label_of(row) or "object:" + ",".join(sorted(row.keys())[:8]))
-                          elif isinstance(row, str):
-                              names.append(row[:80])
-                  catalogs[f"{kind}:{path}"] = names[:80]
-              return catalogs
-
-          try:
-              api = CurveAPI()
-              entries, truncated, pages = fetch_ledger(api, "2026-12-01", "2026-12-09")
-              report = summarize(entries)
-              report["truncated"] = truncated
-              report["pages"] = pages
-              report["catalogs"] = probe_catalogs(api)
-              seal(report)
-          except Exception as exc:
-              print("Read-only probe failed: " + type(exc).__name__)
-              sys.exit(1)
+          api = CurveAPI()
+          params = {"startDate": "2026-12-01", "endDate": "2026-12-09"}
+          data = api._get("ledger_entry", params, cheetah=True)
+          entries = list(data.get("objects") or [])
+          pages = 1
+          while data.get("meta", {}).get("next") and pages < 100:
+              pages += 1
+              next_path = data["meta"]["next"]
+              if next_path.startswith("/cheetah/"):
+                  next_path = next_path[len("/cheetah/"):]
+              elif next_path.startswith("cheetah/"):
+                  next_path = next_path[len("cheetah/"):]
+              elif next_path.startswith("/"):
+                  next_path = next_path.lstrip("/")
+              data = api._get(next_path, cheetah=True)
+              entries.extend(data.get("objects") or [])
+          summary = summarize_ledger(entries)
+          print("entries", len(entries), "pages", pages, "truncated", bool(data.get("meta", {}).get("next")))
+          print("production", summary.production)
+          print("credit_applied", summary.credit_applied)
+          print("adjustments", summary.adjustments_total)
+          for line in summary.adjustments:
+              print("adjustment", line.name, line.amount, "patients", line.patients)
+          print("payments_applied", summary.payments_applied)
+          print("saldo", summary.saldo)
+          print("positive_outstanding", summary.positive_outstanding)
+          print("prior_payments", summary.prior_payments)
+          print("deposits", summary.deposits)
+          print("overpayments", summary.overpayments)
+          print("payment_refunds", summary.payment_refunds)
+          print("credit_refunds", summary.credit_refunds)
+          print("collections", summary.collections)
+          print("bank", summary.bank)
+          print("pending_deposit", summary.pending_deposit)
+          print("unclassified", summary.unclassified)
+          print("excluded_credit_receipts", summary.excluded_credit_receipts)
+          print("accounts_receivable", summary.accounts_receivable)
+          print("ar_gap", summary.ar_gap)
+          print("credit_balance", summary.credit_balance)
+          print("credit_gap", summary.credit_gap)
+          print("identities", summary.identities_hold())
+          for line in summary.methods:
+              print("method", line.destination, line.name, line.amount)
+          equation = summary.production - summary.credit_applied - summary.adjustments_total - summary.payments_applied
+          print("equation", equation, "equals_saldo", equation == summary.saldo)
+          print("collections_split", summary.bank + summary.pending_deposit + summary.unclassified)
           PY
