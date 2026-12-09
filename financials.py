@@ -356,14 +356,21 @@ def _detail_key(row: Detail):
     return (row.date, row.patient_id, row.movement, row.detail, row.amount)
 
 
+# Non-breaking spaces keep the indent in Streamlit tables; a normal space is collapsed.
+_CHILD = "\u00a0\u00a0\u00a0\u00a0↳ "
+
+
 def summary_rows(summary: LedgerSummary) -> list[dict[str, str]]:
-    return [
+    rows = [
         {"Item": "Production", "Amount": _text(summary.production)},
         {"Item": "Collected", "Amount": _text(summary.collections)},
-        {"Item": "Deposited to bank (cards, Cherry, CareCredit, Zelle)", "Amount": _text(summary.bank)},
-        {"Item": "Cash to deposit", "Amount": _text(summary.pending_deposit)},
-        {"Item": "Outstanding balance", "Amount": _text(summary.positive_outstanding)},
+        {"Item": f"{_CHILD}Deposited to bank (cards, Cherry, CareCredit, Zelle)", "Amount": _text(summary.bank)},
+        {"Item": f"{_CHILD}Cash to deposit", "Amount": _text(summary.pending_deposit)},
     ]
+    if summary.unclassified != 0:
+        rows.append({"Item": f"{_CHILD}Unclassified", "Amount": _text(summary.unclassified)})
+    rows.append({"Item": "Outstanding balance", "Amount": _text(summary.positive_outstanding)})
+    return rows
 
 
 def reconciliation_rows(summary: LedgerSummary) -> list[dict[str, str]]:
@@ -399,6 +406,26 @@ def bank_rows(summary: LedgerSummary) -> list[dict[str, str]]:
     return rows
 
 
+def month_projection_rows(production, collected, scheduled, production_projection, collections_projection) -> list[dict[str, str]]:
+    """Production so far + booked rest of month, and collected so far + that booking at the rate so far."""
+    booked = Decimal(scheduled)
+    expected = Decimal(collections_projection) - Decimal(collected)
+    return [
+        {
+            "Month projection": "Production",
+            "So far": _text(Decimal(production)),
+            "Booked rest of month": _text(booked),
+            "Projected month": _text(Decimal(production_projection)),
+        },
+        {
+            "Month projection": "Collected",
+            "So far": _text(Decimal(collected)),
+            "Booked rest of month": _text(expected),
+            "Projected month": _text(Decimal(collections_projection)),
+        },
+    ]
+
+
 def render_period_financials(
     st,
     summary: LedgerSummary,
@@ -408,25 +435,23 @@ def render_period_financials(
     production_projection: Decimal | None = None,
     collections_projection: Decimal | None = None,
 ) -> None:
-    rows = summary_rows(summary)
-    st.dataframe(rows, use_container_width=True, hide_index=True, height=48 + 36 * len(rows))
+    # No fixed height: a taller dataframe drew a blank row under the last item.
+    st.dataframe(summary_rows(summary), use_container_width=True, hide_index=True)
+    if scheduled is not None and production_projection is not None and collections_projection is not None:
+        st.subheader("Month projection")
+        st.dataframe(month_projection_rows(
+            summary.production, summary.collections, scheduled,
+            production_projection, collections_projection,
+        ), use_container_width=True, hide_index=True)
+        st.caption("Booked rest of month is treatment still scheduled. Collected from it uses the rate so far, capped at 100%.")
     with st.expander("Details"):
         st.dataframe(reconciliation_rows(summary), use_container_width=True, hide_index=True)
         st.dataframe(bank_rows(summary), use_container_width=True, hide_index=True)
-        extra = []
         if previous is not None:
-            extra.extend([
+            st.dataframe([
                 {"Item": "Previous period production", "Amount": _text(previous.production)},
                 {"Item": "Previous period collected", "Amount": _text(previous.collections)},
                 {"Item": "Previous period outstanding", "Amount": _text(previous.positive_outstanding)},
-            ])
-        if scheduled is not None:
-            extra.append({"Item": "Scheduled rest of month", "Amount": _text(Decimal(scheduled))})
-        if production_projection is not None:
-            extra.append({"Item": "Month projection, production", "Amount": _text(Decimal(production_projection))})
-        if collections_projection is not None:
-            extra.append({"Item": "Month projection, collected", "Amount": _text(Decimal(collections_projection))})
-        if extra:
-            st.dataframe(extra, use_container_width=True, hide_index=True)
+            ], use_container_width=True, hide_index=True)
         if summary.ar_gap != 0 or summary.credit_gap != 0:
             st.error(f"Unexplained ledger difference: {_text(summary.ar_gap)}.")
