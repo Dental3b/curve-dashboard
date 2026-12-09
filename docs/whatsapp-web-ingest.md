@@ -8,7 +8,7 @@ Meta webhook delivery, signature checks, and the daily summary send path are unc
 
 Each accepted record follows the existing capture path:
 
-- The phone is normalized to digits (a 10-digit US number gets a leading `1`, the same rule the dashboard uses when it matches Curve) and then HMAC-SHA256 keyed with `CONTACT_HASH_KEY`.
+- The phone is normalized to digits (a 10-digit US number gets a leading `1`, the same rule the dashboard uses when it matches Curve) and then HMAC-SHA256 keyed with `CONTACT_HASH_KEY`. The same write stores the US area code, or a mark that the number is not a US number. The full phone is still not stored. The live funnel uses that area code only for first messages in December 2026; see [whatsapp-live.md](whatsapp-live.md).
 - The stable id is prefixed with `waweb:` and hashed the same way. The clear-text id is not stored. Repeating an id does not increase the daily message count.
 - The earliest coded contact (`d3b_whatsapp_first_contacts`) and the America/New_York daily activity document (`d3b_whatsapp_daily_activity`) are updated by the same helpers the Meta webhook uses.
 
