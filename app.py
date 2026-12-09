@@ -464,77 +464,18 @@ active_items = filter_active_scheduled_items(future_items, active_appt_ids)
 scheduled_total = sum_scheduled(active_items)
 fin = summarize_ledger(ledger)
 prev_fin = summarize_ledger(prev_ledger)
-prev_full_fin = summarize_ledger(prev_full_ledger)
 month_projection = projected_total(fin.production, scheduled_total)
 collections_projection = projected_collections(fin.collections, fin.production, scheduled_total)
 
 st.markdown("---")
-st.subheader("Finanzas")
-prod_col, coll_col, saldo_col, proj_col = st.columns(4)
-prod_col.metric("Producción", f"${fin.production:,.2f}")
-coll_col.metric("Cobros", f"${fin.collections:,.2f}")
-saldo_col.metric("Saldo pendiente real", f"${fin.positive_outstanding:,.2f}")
-proj_col.metric("Proyección producción", f"${month_projection:,.2f}")
-render_period_financials(st, fin)
-
-compare = pd.DataFrame({
-    "Concepto": [
-        "Producción",
-        "Cobros",
-        "Crédito aplicado",
-        "Ajustes",
-        "Pagos aplicados",
-        "Saldo pendiente real",
-        "Neto del periodo",
-        "Producción / día",
-        "Producción / paciente",
-        "Días",
-        "Agendado (resto del mes)",
-        "Proyección del mes (producción)",
-        "Proyección del mes (cobros)",
-        "Mes anterior completo · producción",
-        "Mes anterior completo · cobros",
-    ],
-    curr_label: [
-        f"${fin.production:,.2f}",
-        f"${fin.collections:,.2f}",
-        f"${fin.credit_applied:,.2f}",
-        f"${fin.adjustments_total:,.2f}",
-        f"${fin.payments_on_this_production:,.2f}",
-        f"${fin.positive_outstanding:,.2f}",
-        f"${fin.saldo:,.2f}",
-        f"${prod_per_day:,.2f}",
-        f"${prod_per_patient:,.2f}",
-        str(days_in_range),
-        f"${scheduled_total:,.2f}",
-        f"${month_projection:,.2f}",
-        f"${collections_projection:,.2f}",
-        "—",
-        "—",
-    ],
-    prev_label: [
-        f"${prev_fin.production:,.2f}",
-        f"${prev_fin.collections:,.2f}",
-        f"${prev_fin.credit_applied:,.2f}",
-        f"${prev_fin.adjustments_total:,.2f}",
-        f"${prev_fin.payments_on_this_production:,.2f}",
-        f"${prev_fin.positive_outstanding:,.2f}",
-        f"${prev_fin.saldo:,.2f}",
-        f"${prev_prod_day:,.2f}",
-        f"${prev_prod_pat:,.2f}",
-        str(prev_days),
-        "—",
-        "—",
-        "—",
-        f"${prev_full_fin.production:,.2f}",
-        f"${prev_full_fin.collections:,.2f}",
-    ],
-})
-st.dataframe(compare, use_container_width=True, hide_index=True, height=560)
-st.caption(
-    "Proyección de producción = producción del periodo + lo agendado que falta en el mes. "
-    "Proyección de cobros = cobros del periodo + lo agendado × (cobros ÷ producción), con esa tasa entre 0% y 100%. "
-    f"La columna {prev_label} compara los mismos días del mes anterior."
+st.subheader("Financials")
+render_period_financials(
+    st,
+    fin,
+    previous=prev_fin,
+    scheduled=scheduled_total,
+    production_projection=month_projection,
+    collections_projection=collections_projection,
 )
 
 # ---------------------------------------------------------------------------
@@ -854,7 +795,7 @@ if ar_ledger:
             for line in ar_fin.adjustments:
                 st.caption(f"{line.name}: {line.patients} patients · ${line.amount:,.2f}")
             total_patients = len({row.patient_id for row in ar_fin.patients if row.adjustments and row.patient_id})
-            st.caption(f"**Ajustes: {total_patients} patients · ${total_adj:,.2f} ({adj_pct:.1f}%)**")
+            st.caption(f"**Adjustments: {total_patients} patients · ${total_adj:,.2f} ({adj_pct:.1f}%)**")
         # Pie chart
         if with_appt_total > 0 or no_appt_total > 0 or missed_total > 0:
             import plotly.express as px
@@ -873,6 +814,6 @@ else:
     st.info("No ledger data.")
 
 st.markdown("---")
-st.caption("Datos de Curve Hero, solo lectura. La conciliación usa calculations del ledger, no el amount de partida doble. $49 = factura de paciente nuevo.")
+st.caption("Data from Curve Hero, read only. $49 = new patient fee.")
 
 
