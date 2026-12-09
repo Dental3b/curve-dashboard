@@ -11,19 +11,9 @@ from collections import defaultdict
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
-BANK = "En banco"
-PENDING = "Por depositar"
-UNCLASSIFIED = "Sin clasificar"
-
-_TX = {
-    "Invoice": "Factura",
-    "Payment": "Pago",
-    "Adjustment": "Ajuste",
-    "Deposit": "Depósito",
-    "Overpayment": "Sobrepago",
-    "PaymentRefund": "Reembolso",
-    "CreditTransfer": "Transferencia de crédito",
-}
+BANK = "Deposited to bank"
+PENDING = "Cash to deposit"
+UNCLASSIFIED = "Unclassified"
 
 
 def money(value) -> Decimal:
@@ -46,9 +36,8 @@ def _calc(entry: dict, key: str) -> Decimal:
 
 
 def _movement(entry: dict) -> str:
-    raw = entry.get("transactionType")
-    text = " ".join(str(raw or "").split())
-    return _TX.get(text, text or "Movimiento")
+    text = " ".join(str(entry.get("transactionType") or "").split())
+    return text or "Entry"
 
 
 def _posted_on(entry: dict) -> str:
@@ -65,7 +54,7 @@ def payment_method_name(entry: dict) -> str:
     if isinstance(raw, dict):
         raw = raw.get("name")
     text = " ".join(str(raw or "").split())
-    return text or "Sin tipo"
+    return text or "No type"
 
 
 def adjustment_name(entry: dict) -> str:
@@ -73,7 +62,7 @@ def adjustment_name(entry: dict) -> str:
     if isinstance(raw, dict):
         raw = raw.get("name")
     text = " ".join(str(raw or "").split())
-    return text or "Sin tipo"
+    return text or "No type"
 
 
 def method_destination(name: str) -> str:
@@ -118,11 +107,11 @@ class Detail:
 
     def as_row(self) -> dict[str, str]:
         return {
-            "Fecha": self.date,
-            "ID paciente": self.patient_id,
-            "Movimiento": self.movement,
-            "Detalle": self.detail,
-            "Importe": _text(self.amount),
+            "Date": self.date,
+            "Patient ID": self.patient_id,
+            "Type": self.movement,
+            "Detail": self.detail,
+            "Amount": _text(self.amount),
         }
 
 
@@ -267,7 +256,7 @@ def summarize_ledger(entries: list[dict] | None) -> LedgerSummary:
         posted = _posted_on(entry)
         if produced != 0:
             code = str(entry.get("insuranceCode") or "").strip()
-            production_details.append(Detail(posted, patient_id, movement, code or "Producción", produced))
+            production_details.append(Detail(posted, patient_id, movement, code or "Production", produced))
         if credit != 0:
             credit_details.append(Detail(
                 posted, patient_id, movement, payment_method_name(entry), -credit,
@@ -367,183 +356,77 @@ def _detail_key(row: Detail):
     return (row.date, row.patient_id, row.movement, row.detail, row.amount)
 
 
+def summary_rows(summary: LedgerSummary) -> list[dict[str, str]]:
+    return [
+        {"Item": "Production", "Amount": _text(summary.production)},
+        {"Item": "Collected", "Amount": _text(summary.collections)},
+        {"Item": "Deposited to bank (cards, Cherry, CareCredit, Zelle)", "Amount": _text(summary.bank)},
+        {"Item": "Cash to deposit", "Amount": _text(summary.pending_deposit)},
+        {"Item": "Outstanding balance", "Amount": _text(summary.positive_outstanding)},
+    ]
+
+
 def reconciliation_rows(summary: LedgerSummary) -> list[dict[str, str]]:
-    """Signed rows. The main lines add up to the saldo; adjustment types add up to Ajustes."""
+    """Signed rows. Main lines add to the outstanding balance; adjustment types add to Adjustments."""
     rows = [
-        {"Concepto": "Producción", "Importe": _text(summary.production), "Suma": "si"},
-        {"Concepto": "Crédito aplicado", "Importe": _text(-summary.credit_applied), "Suma": "si"},
-        {"Concepto": "Ajustes", "Importe": _text(-summary.adjustments_total), "Suma": "si"},
+        {"Item": "Production", "Amount": _text(summary.production)},
+        {"Item": "Credit applied", "Amount": _text(-summary.credit_applied)},
+        {"Item": "Adjustments", "Amount": _text(-summary.adjustments_total)},
     ]
     for line in summary.adjustments:
-        rows.append({
-            "Concepto": f"· {line.name}",
-            "Importe": _text(-line.amount),
-            "Suma": "tipo",
-        })
+        rows.append({"Item": f"· {line.name}", "Amount": _text(-line.amount)})
     rows.extend([
-        {"Concepto": "Pagos aplicados", "Importe": _text(-summary.payments_on_this_production), "Suma": "si"},
-        {"Concepto": "Saldo pendiente real", "Importe": _text(summary.positive_outstanding), "Suma": "resultado"},
-        {"Concepto": "Pagos a saldo anterior", "Importe": _text(-summary.prior_payments), "Suma": "puente"},
-        {"Concepto": "Pagos del periodo", "Importe": _text(-summary.payments_applied), "Suma": "puente"},
+        {"Item": "Payments applied to this production", "Amount": _text(-summary.payments_on_this_production)},
+        {"Item": "Outstanding balance", "Amount": _text(summary.positive_outstanding)},
+        {"Item": "Payments on older balances", "Amount": _text(-summary.prior_payments)},
+        {"Item": "Payments this period", "Amount": _text(-summary.payments_applied)},
+        {"Item": "Unclassified", "Amount": _text(summary.unclassified)},
     ])
     return rows
 
 
 def bank_rows(summary: LedgerSummary) -> list[dict[str, str]]:
     rows = [
-        {"Método": line.name, "Importe": _text(line.amount), "Destino": line.destination, "Suma": "metodo"}
+        {"Method": line.name, "Amount": _text(line.amount), "Where": line.destination}
         for line in summary.methods
     ]
     rows.extend([
-        {"Método": "En banco", "Importe": _text(summary.bank), "Destino": BANK, "Suma": "destino"},
-        {"Método": "Efectivo y cheques por depositar", "Importe": _text(summary.pending_deposit), "Destino": PENDING, "Suma": "destino"},
-        {"Método": "Sin clasificar", "Importe": _text(summary.unclassified), "Destino": UNCLASSIFIED, "Suma": "destino"},
-        {"Método": "Cobros", "Importe": _text(summary.collections), "Destino": "", "Suma": "total"},
+        {"Method": "Deposited to bank", "Amount": _text(summary.bank), "Where": BANK},
+        {"Method": "Cash to deposit", "Amount": _text(summary.pending_deposit), "Where": PENDING},
+        {"Method": "Unclassified", "Amount": _text(summary.unclassified), "Where": UNCLASSIFIED},
+        {"Method": "Collected", "Amount": _text(summary.collections), "Where": ""},
     ])
     return rows
 
 
-def render_period_financials(st, summary: LedgerSummary) -> None:
-    st.markdown("#### Conciliación")
-    st.caption(
-        "Producción − crédito aplicado − ajustes − pagos aplicados = saldo pendiente real. "
-        "Los renglones con punto suman Ajustes; no se restan otra vez."
-    )
-    recon = reconciliation_rows(summary)
-    shown = [row for row in recon if row["Suma"] != "puente"]
-    st.dataframe(
-        shown,
-        use_container_width=True,
-        hide_index=True,
-        column_order=["Concepto", "Importe"],
-        height=min(560, 48 + 36 * len(shown)),
-    )
-    st.caption(
-        "Pagos aplicados cubren la producción de este periodo. "
-        f"Pagos del periodo {_text(summary.payments_applied)} − pagos a saldo anterior "
-        f"{_text(summary.prior_payments)} = pagos aplicados {_text(summary.payments_on_this_production)}. "
-        f"Saldo pendiente real {_text(summary.positive_outstanding)} − pagos a saldo anterior "
-        f"{_text(summary.prior_payments)} = neto del periodo {_text(summary.saldo)}."
-    )
-    _details(st, "Producción", summary.production_details)
-    _details(st, "Crédito aplicado", summary.credit_details)
-    for line in summary.adjustments:
-        _details(st, f"Ajuste · {line.name}", line.details)
-    if not summary.adjustments:
-        _details(st, "Ajustes", ())
-    _applied_details(st, summary)
-    _details(st, "Pagos del periodo", summary.payment_details)
-    owing = [row for row in summary.patients if row.balance > 0]
-    prior = [row for row in summary.patients if row.balance < 0]
-    _patient_details(st, "Aún debido de esta producción", owing)
-    _patient_details(st, "Pagos a saldo anterior", prior)
-
-    st.markdown("#### Entradas al banco")
-    st.caption(
-        "Cobros = entradas ya en el banco + efectivo y cheques por depositar + sin clasificar. "
-        "Estimación según el tipo de pago en Curve. No hay estado de cuenta del banco."
-    )
-    bank = bank_rows(summary)
-    st.dataframe(
-        bank,
-        use_container_width=True,
-        hide_index=True,
-        column_order=["Método", "Importe", "Destino"],
-        height=min(560, 48 + 36 * len(bank)),
-    )
-    _details(st, "Entradas al banco", tuple(detail for line in summary.methods for detail in line.details))
-    if summary.excluded_credit_receipts != 0:
-        st.caption(
-            "Un movimiento marcado como crédito de cuenta quedó fuera de los cobros "
-            f"({_text(summary.excluded_credit_receipts)}). No es dinero nuevo."
-        )
-    if summary.ar_gap != 0 or summary.credit_gap != 0:
-        st.error(
-            "Diferencia no explicada contra el ledger: "
-            f"cuentas por cobrar {_text(summary.ar_gap)}, crédito {_text(summary.credit_gap)}."
-        )
-    else:
-        st.caption("Cuadra al centavo con los movimientos del ledger.")
-    st.caption(
-        "La producción es el trabajo facturado en el periodo. Los cobros son el dinero recibido. "
-        "No son iguales: parte de la producción se cubre con crédito de un prepago anterior, "
-        "parte se descuenta con ajustes, y el resto es el saldo pendiente. "
-        "Un prepago recibido en el periodo entra en cobros y baja la producción solo cuando se aplica. "
-        "Tarjeta, Cherry, CareCredit y Zelle se cuentan en banco. Efectivo y cheques siguen por depositar."
-    )
-    if summary.overpayments != 0 or summary.deposits != 0 or summary.payment_refunds != 0:
-        st.caption(
-            "Los cobros incluyen pagos del periodo "
-            f"({_text(summary.payments_applied)}), depósitos ({_text(summary.deposits)}) "
-            f"y sobrepagos ({_text(summary.overpayments)}), menos reembolsos "
-            f"({_text(summary.payment_refunds + summary.credit_refunds)}). "
-            "El movimiento de cuentas por cobrar de Curve "
-            f"({_text(summary.accounts_receivable)}) es el neto del periodo "
-            f"({_text(summary.saldo)}) más los sobrepagos y reembolsos de pago."
-        )
-
-
-def _details(st, title: str, rows: tuple[Detail, ...]) -> None:
-    total = _details_total(rows)
-    with st.expander(f"Detalle · {title} · {_text(total)}"):
-        if not rows:
-            st.caption("Sin movimientos en el periodo.")
-            return
-        st.dataframe(
-            [row.as_row() for row in rows],
-            use_container_width=True,
-            hide_index=True,
-            column_config={
-                "ID paciente": st.column_config.TextColumn("ID paciente"),
-            },
-        )
-        st.caption(f"Suma del detalle: {_text(total)}")
-
-
-def _applied_details(st, summary: LedgerSummary) -> None:
-    rows = []
-    for row in summary.patients:
-        applied = row.payments + min(row.balance, Decimal(0))
-        if applied == 0:
-            continue
-        rows.append(row)
-    with st.expander(f"Detalle · Pagos aplicados · {_text(summary.payments_on_this_production)}"):
-        if not rows:
-            st.caption("Sin pagos aplicados a la producción de este periodo.")
-            return
-        st.dataframe(
-            [{
-                "ID paciente": row.patient_id,
-                "Pagos del periodo": _text(row.payments),
-                "Aplicado a esta producción": _text(row.payments + min(row.balance, Decimal(0))),
-                "Saldo": _text(row.balance),
-            } for row in rows],
-            use_container_width=True,
-            hide_index=True,
-            column_config={"ID paciente": st.column_config.TextColumn("ID paciente")},
-        )
-        st.caption(
-            "Cada renglón sale de los movimientos de ese paciente en el periodo. "
-            f"Suma aplicada: {_text(summary.payments_on_this_production)}."
-        )
-
-
-def _patient_details(st, title: str, rows: list[PatientBalance]) -> None:
-    total = sum((row.balance for row in rows), Decimal(0))
-    with st.expander(f"Detalle · {title} · {_text(total)}"):
-        if not rows:
-            st.caption("Sin pacientes en este grupo.")
-            return
-        st.dataframe(
-            [{
-                "ID paciente": row.patient_id,
-                "Producción": _text(row.production),
-                "Pagos": _text(row.payments),
-                "Crédito": _text(row.credit_applied),
-                "Ajustes": _text(row.adjustments),
-                "Saldo": _text(row.balance),
-            } for row in rows],
-            use_container_width=True,
-            hide_index=True,
-            column_config={"ID paciente": st.column_config.TextColumn("ID paciente")},
-        )
+def render_period_financials(
+    st,
+    summary: LedgerSummary,
+    *,
+    previous: LedgerSummary | None = None,
+    scheduled: Decimal | None = None,
+    production_projection: Decimal | None = None,
+    collections_projection: Decimal | None = None,
+) -> None:
+    rows = summary_rows(summary)
+    st.dataframe(rows, use_container_width=True, hide_index=True, height=48 + 36 * len(rows))
+    with st.expander("Details"):
+        st.dataframe(reconciliation_rows(summary), use_container_width=True, hide_index=True)
+        st.dataframe(bank_rows(summary), use_container_width=True, hide_index=True)
+        extra = []
+        if previous is not None:
+            extra.extend([
+                {"Item": "Previous period production", "Amount": _text(previous.production)},
+                {"Item": "Previous period collected", "Amount": _text(previous.collections)},
+                {"Item": "Previous period outstanding", "Amount": _text(previous.positive_outstanding)},
+            ])
+        if scheduled is not None:
+            extra.append({"Item": "Scheduled rest of month", "Amount": _text(Decimal(scheduled))})
+        if production_projection is not None:
+            extra.append({"Item": "Month projection, production", "Amount": _text(Decimal(production_projection))})
+        if collections_projection is not None:
+            extra.append({"Item": "Month projection, collected", "Amount": _text(Decimal(collections_projection))})
+        if extra:
+            st.dataframe(extra, use_container_width=True, hide_index=True)
+        if summary.ar_gap != 0 or summary.credit_gap != 0:
+            st.error(f"Unexplained ledger difference: {_text(summary.ar_gap)}.")

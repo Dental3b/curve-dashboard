@@ -1,7 +1,7 @@
 import unittest
 from decimal import Decimal
 
-from financials import BANK, PENDING, UNCLASSIFIED, summarize_ledger
+from financials import BANK, PENDING, UNCLASSIFIED, summarize_ledger, summary_rows
 
 
 def entry(**calculations):
@@ -115,7 +115,7 @@ class LedgerMathTests(unittest.TestCase):
         self.assertEqual(by_name["Check"].destination, PENDING)
         self.assertEqual(by_name["Cheque"].destination, PENDING)
         self.assertEqual(by_name["Bitcoin"].destination, UNCLASSIFIED)
-        self.assertEqual(by_name["Sin tipo"].destination, UNCLASSIFIED)
+        self.assertEqual(by_name["No type"].destination, UNCLASSIFIED)
         self.assertEqual(summary.unclassified, Decimal("0.50"))
         self.assertEqual(summary.collections, Decimal("37.00"))
         self.assertEqual(summary.bank + summary.pending_deposit + summary.unclassified, summary.collections)
@@ -143,6 +143,46 @@ class LedgerMathTests(unittest.TestCase):
         self.assertEqual(summary.methods[0].name, "Account Credit")
         self.assertEqual(summary.methods[0].destination, UNCLASSIFIED)
         self.assertTrue(summary.identities_hold())
+
+    def test_december_owner_totals_and_english_summary(self):
+        ledger = [
+            entry(patient_id="10", transaction_type="Invoice", production="19122.99", code="D0120"),
+            entry(patient_id="10", transaction_type="Adjustment", adjustment_type="Cash Discount", adjustments="-412.25"),
+            entry(patient_id="10", transaction_type="Adjustment", adjustment_type="Write-off", adjustments="-99.00"),
+            entry(patient_id="10", transaction_type="Adjustment", adjustment_type="Family & Friends", adjustments="-53.00"),
+            entry(patient_id="10", transaction_type="Adjustment", adjustment_type="Professional Courtesy", adjustments="-49.00"),
+            entry(patient_id="10", transaction_type="Adjustment", adjustment_type="NP 2x1", adjustments="-49.00"),
+            entry(patient_id="10", transaction_type="Payment", payment_type="Account Credit", paymentsFromAccountCredit="-4227.00"),
+            entry(patient_id="10", transaction_type="Payment", payment_type="Visa", payments="4310.99"),
+            entry(patient_id="11", transaction_type="Payment", payment_type="Visa", payments="473.00"),
+            entry(patient_id="10", transaction_type="Payment", payment_type="CHERRY", payments="4016.00"),
+            entry(patient_id="10", transaction_type="Payment", payment_type="Mastercard", payments="3612.00"),
+            entry(patient_id="10", transaction_type="Payment", payment_type="Debit", payments="745.00"),
+            entry(patient_id="10", transaction_type="Payment", payment_type="CareCredit", payments="600.00"),
+            entry(patient_id="10", transaction_type="Payment", payment_type="ZELLE", payments="24.90"),
+            entry(patient_id="10", transaction_type="Payment", payment_type="Cash", payments="404.85"),
+            entry(patient_id="12", transaction_type="Deposit", payment_type="Cash", deposits="2494.00"),
+            entry(patient_id="13", transaction_type="Overpayment", payment_type="Account Credit", overpayments="148.00",
+                  changeInAccountsReceivable="195.00", changeInCreditBalance="-1585.00"),
+        ]
+        summary = summarize_ledger(ledger)
+        self.assertEqual(
+            summary.production - summary.credit_applied - summary.adjustments_total - summary.payments_on_this_production,
+            Decimal("520.00"),
+        )
+        self.assertEqual(summary.positive_outstanding, Decimal("520.00"))
+        self.assertEqual(summary.collections, Decimal("16828.74"))
+        self.assertEqual(summary.bank, Decimal("13781.89"))
+        self.assertEqual(summary.pending_deposit, Decimal("2898.85"))
+        self.assertTrue(summary.identities_hold())
+        labels = [row["Item"] for row in summary_rows(summary)]
+        self.assertEqual(labels, [
+            "Production",
+            "Collected",
+            "Deposited to bank (cards, Cherry, CareCredit, Zelle)",
+            "Cash to deposit",
+            "Outstanding balance",
+        ])
 
     def test_blank_ledger_is_balanced(self):
         summary = summarize_ledger([])
