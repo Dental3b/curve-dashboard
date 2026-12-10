@@ -11,7 +11,7 @@ import json
 import os
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from urllib.error import HTTPError, URLError
@@ -292,6 +292,99 @@ class MetaSender:
             raise RuntimeError("Meta response has no message ID; check delivery before retrying")
         return message_id
 
+    def with_recipient(self, recipient):
+        number = recipient.strip().lstrip("+")
+        if number == self.recipient:
+            return self
+        if not re.fullmatch(r"[1-9][0-9]{7,14}", number):
+            raise RuntimeError("Invalid WhatsApp recipient")
+        return replace(self, recipient=number)
+
+
+def production_recipient():
+    """Optional extra recipient. Empty means the historical single-recipient send."""
+    raw = os.environ.get("WHATSAPP_TO_BRETT", "").strip()
+    if not raw:
+        return None
+    number = raw.lstrip("+")
+    if not re.fullmatch(r"[1-9][0-9]{7,14}", number):
+        raise RuntimeError("Invalid WhatsApp recipient: WHATSAPP_TO_BRETT")
+    return number
+
+
+def recipient_digest(number):
+    # The state branch is public. Store a digest, not the phone number.
+    return hashlib.sha256(f"whatsapp-recipient\n{number}".encode()).hexdigest()
+
+
+def accepted_deliveries(record):
+    deliveries = record.get("deliveries")
+    if not isinstance(deliveries, dict):
+        return {}
+    return {key: value for key, value in deliveries.items()
+            if isinstance(value, dict) and value.get("status") == "accepted"}
+
+
+def delivery_snapshot(deliveries):
+    return {key: dict(value) for key, value in deliveries.items()}
+
+
+def deliver_close(summary, now, store, sender, record, since, extra):
+    """Send the same close to each still-pending recipient, primary first."""
+    targets = [sender.recipient]
+    if summary.production != 0 and extra != sender.recipient:
+        targets.append(extra)
+    elif summary.production == 0:
+        print("Production is zero; the additional recipient is not notified")
+    raw = record.get("deliveries")
+    deliveries = {}
+    if isinstance(raw, dict):
+        deliveries = {key: dict(value) for key, value in raw.items() if isinstance(value, dict)}
+    pending = []
+    for number in targets:
+        state = (deliveries.get(recipient_digest(number)) or {}).get("status")
+        if state == "accepted":
+            continue
+        if state == "sending":
+            raise RuntimeError("Previous send is unconfirmed; check Meta before resetting the date's state")
+        pending.append(number)
+    if not pending:
+        store.write({"status": "accepted", "accepted_at": now.isoformat(),
+                     "deliveries": delivery_snapshot(deliveries)})
+        print("Already accepted by Meta for this date; skipping")
+        return
+    message = CloseMessage(summary, since)
+    for index, number in enumerate(pending):
+        digest = recipient_digest(number)
+        deliveries[digest] = {"status": "sending", "started_at": now.isoformat()}
+        store.write({"status": "sending", "started_at": now.isoformat(),
+                     "deliveries": delivery_snapshot(deliveries)})
+        try:
+            sender.with_recipient(number).send(message)
+        except ApiError as error:
+            if 400 <= error.status < 500 and error.status != 408:
+                deliveries.pop(digest, None)
+                accepted = {key: value for key, value in deliveries.items()
+                            if value.get("status") == "accepted"}
+                if accepted:
+                    store.write({"status": "ready", "ready_since": record["ready_since"],
+                                 "fingerprint": record.get("fingerprint"),
+                                 "close_rule": record.get("close_rule"),
+                                 "deliveries": delivery_snapshot(accepted)})
+                else:
+                    store.write(record)  # Explicit rejection: permit a later retry after correction.
+            raise
+        deliveries[digest] = {"status": "accepted", "accepted_at": now.isoformat()}
+        if index != len(pending) - 1:
+            # Keep the day open so a crash cannot mark the unsent recipient accepted.
+            store.write({"status": "ready", "ready_since": record["ready_since"],
+                         "fingerprint": record.get("fingerprint"),
+                         "close_rule": record.get("close_rule"),
+                         "deliveries": delivery_snapshot(deliveries)})
+    store.write({"status": "accepted", "accepted_at": now.isoformat(),
+                 "deliveries": delivery_snapshot(deliveries)})
+    print("Meta accepted the message; delivery confirmation requires the existing WhatsApp webhook")
+
 
 def process(summary, now, store, sender):
     now = now.astimezone(EASTERN)
@@ -306,34 +399,47 @@ def process(summary, now, store, sender):
         raise RuntimeError("Previous send is unconfirmed; check Meta before resetting the date's state")
     # An actual appointment day is required, including days with only cancellations
     # or no-shows. Empty schedules do not imply a patient just left.
+    # A recipient already accepted stays accepted if the schedule changes before
+    # another recipient is sent. That continuation is the only path that reads deliveries.
     ready = summary.appointments > 0 and summary.pending == 0
-    if not ready:
+    committed = accepted_deliveries(record)
+    if not ready and not committed:
         if status == "ready":
             store.write({"status": "waiting"})
         print("Waiting for all of today's appointments to close")
         return
     fingerprint = summary.fingerprint()
-    if (status != "ready" or record.get("close_rule") != CLOSE_RULE
+    if not committed and (status != "ready" or record.get("close_rule") != CLOSE_RULE
             or record.get("fingerprint") != fingerprint):
         store.write({"status": "ready", "ready_since": now.isoformat(),
                      "fingerprint": fingerprint, "close_rule": CLOSE_RULE})
         print("All appointments closed; starting the 15-minute grace period")
         return
     since = datetime.fromisoformat(record["ready_since"])
-    if now - since < timedelta(minutes=15):
+    if not committed and now - since < timedelta(minutes=15):
         print("Waiting for the 15-minute close interval")
         return
-    # Record intent BEFORE POST. An ambiguous network failure must not trigger duplicates.
-    store.write({"status": "sending", "started_at": now.isoformat()})
-    try:
-        sender.send(CloseMessage(summary, since))
-    except ApiError as error:
-        if 400 <= error.status < 500 and error.status != 408:
-            store.write(record)  # Explicit rejection: permit a later retry after correction.
-        raise
-    # Message IDs can encode the recipient; acceptance state is sufficient for deduplication.
-    store.write({"status": "accepted", "accepted_at": now.isoformat()})
-    print("Meta accepted the message; delivery confirmation requires the existing WhatsApp webhook")
+    extra = production_recipient()
+    primary = getattr(sender, "recipient", None)
+    # Zero production still notifies WHATSAPP_TO. The extra recipient is omitted,
+    # and the state write stays the historical single-recipient record.
+    multi = extra is not None and extra != primary and (summary.production != 0 or committed)
+    if not multi:
+        if extra is not None and extra != primary and summary.production == 0:
+            print("Production is zero; the additional recipient is not notified")
+        # Record intent BEFORE POST. An ambiguous network failure must not trigger duplicates.
+        store.write({"status": "sending", "started_at": now.isoformat()})
+        try:
+            sender.send(CloseMessage(summary, since))
+        except ApiError as error:
+            if 400 <= error.status < 500 and error.status != 408:
+                store.write(record)  # Explicit rejection: permit a later retry after correction.
+            raise
+        # Message IDs can encode the recipient; acceptance state is sufficient for deduplication.
+        store.write({"status": "accepted", "accepted_at": now.isoformat()})
+        print("Meta accepted the message; delivery confirmation requires the existing WhatsApp webhook")
+        return
+    deliver_close(summary, now, store, sender, record, since, extra)
 
 
 def main():
