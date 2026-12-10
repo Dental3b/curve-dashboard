@@ -2,6 +2,7 @@ import base64
 import copy
 import io
 import json
+import os
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -33,11 +34,44 @@ def report(**changes):
     return daily.Summary(**values)
 
 
+PRIMARY = "14045550111"
+BRETT = "14045550122"
+
+
+class ScriptedSender:
+    def __init__(self, recipient, outcomes, calls):
+        self.recipient = recipient
+        self.outcomes = outcomes
+        self.calls = calls
+
+    def with_recipient(self, recipient):
+        return ScriptedSender(recipient.strip().lstrip("+"), self.outcomes, self.calls)
+
+    def send(self, message):
+        self.calls.append((self.recipient, list(message.parameters())))
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
 class DailySummaryTests(unittest.TestCase):
     def setUp(self):
         quiet = patch("sys.stdout", new_callable=io.StringIO)
         quiet.start()
         self.addCleanup(quiet.stop)
+        self._brett = os.environ.pop("WHATSAPP_TO_BRETT", None)
+        self.addCleanup(self._restore_brett_env)
+
+    def _restore_brett_env(self):
+        if self._brett is None:
+            os.environ.pop("WHATSAPP_TO_BRETT", None)
+        else:
+            os.environ["WHATSAPP_TO_BRETT"] = self._brett
+
+    def _sender(self, outcomes):
+        calls = []
+        return ScriptedSender(PRIMARY, outcomes, calls), calls
 
     def test_ledger_uses_calculations_not_double_entry_amounts(self):
         ledger = [
@@ -248,6 +282,7 @@ class DailySummaryTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             daily.process(report(), NOW + timedelta(minutes=15), state, sender)
         self.assertEqual(state.record["status"], "sending")
+        self.assertEqual(set(state.record), {"status", "started_at"})
         with self.assertRaises(RuntimeError):
             daily.process(report(), NOW + timedelta(minutes=30), state, sender)
         sender.send.assert_called_once()
@@ -259,8 +294,10 @@ class DailySummaryTests(unittest.TestCase):
         with self.assertRaises(daily.ApiError):
             daily.process(report(), NOW + timedelta(minutes=15), state, sender)
         self.assertEqual(state.record["status"], "ready")
+        self.assertNotIn("deliveries", state.record)
         daily.process(report(), NOW + timedelta(minutes=30), state, sender)
         self.assertEqual(state.record["status"], "accepted")
+        self.assertEqual(set(state.record), {"status", "accepted_at"})
 
     def test_failed_state_reservation_prevents_send(self):
         state, sender = MemoryState(), Mock()
@@ -365,6 +402,164 @@ class DailySummaryTests(unittest.TestCase):
             state.write({"status": "ready"})
         self.assertEqual(api.call_args.kwargs["payload"]["sha"], "old")
         self.assertEqual(state.sha, "new")
+
+    def test_brett_receives_the_same_close_and_a_retry_does_not_repeat_it(self):
+        state = MemoryState()
+        sender, calls = self._sender(["wamid.primary", "wamid.brett"])
+        with patch.dict("os.environ", {"WHATSAPP_TO_BRETT": "+" + BRETT}):
+            daily.process(report(), NOW, state, sender)
+            daily.process(report(), NOW + timedelta(minutes=14), state, sender)
+            self.assertEqual(calls, [])
+            daily.process(report(), NOW + timedelta(minutes=15), state, sender)
+            daily.process(report(), NOW + timedelta(minutes=30), state, sender)
+        self.assertEqual([number for number, _ in calls], [PRIMARY, BRETT])
+        self.assertEqual(calls[0][1], calls[1][1])
+        self.assertEqual(calls[0][1][0], "23 Oct 2026 · Cierre detectado: 5:00 p. m. (hora de Georgia)")
+        self.assertEqual(state.record["status"], "accepted")
+        stored = json.dumps(state.record)
+        self.assertNotIn(PRIMARY, stored)
+        self.assertNotIn(BRETT, stored)
+
+    def test_zero_production_notifies_the_existing_recipient_only(self):
+        state, sender = MemoryState(), Mock()
+        sender.recipient = PRIMARY
+        summary = report(production=Decimal("0"), patients=0)
+        with patch.dict("os.environ", {"WHATSAPP_TO_BRETT": BRETT}):
+            daily.process(summary, NOW, state, sender)
+            daily.process(summary, NOW + timedelta(minutes=15), state, sender)
+        sender.send.assert_called_once()
+        self.assertEqual(sender.send.call_args.args[0].parameters()[1:], ["0.00", "1,798.10", "0.0", "0"])
+        self.assertEqual(set(state.record), {"status", "accepted_at"})
+        self.assertFalse(hasattr(sender, "with_recipient") and sender.with_recipient.called)
+
+    def test_negative_production_still_notifies_brett(self):
+        state = MemoryState()
+        sender, calls = self._sender(["wamid.primary", "wamid.brett"])
+        summary = report(production=Decimal("-1.00"))
+        with patch.dict("os.environ", {"WHATSAPP_TO_BRETT": BRETT}):
+            daily.process(summary, NOW, state, sender)
+            daily.process(summary, NOW + timedelta(minutes=15), state, sender)
+        self.assertEqual([number for number, _ in calls], [PRIMARY, BRETT])
+
+    def test_blank_or_same_brett_number_keeps_a_single_send(self):
+        for value in ("", "   ", PRIMARY):
+            with self.subTest(value=value):
+                state, sender = MemoryState(), Mock()
+                sender.recipient = PRIMARY
+                with patch.dict("os.environ", {"WHATSAPP_TO_BRETT": value}):
+                    daily.process(report(), NOW, state, sender)
+                    daily.process(report(), NOW + timedelta(minutes=15), state, sender)
+                sender.send.assert_called_once()
+                self.assertEqual(set(state.record), {"status", "accepted_at"})
+
+    def test_invalid_brett_number_does_not_send_or_echo_the_value(self):
+        state, sender = MemoryState(), Mock()
+        sender.recipient = PRIMARY
+        with patch.dict("os.environ", {"WHATSAPP_TO_BRETT": "12345"}):
+            daily.process(report(), NOW, state, sender)
+            with self.assertRaises(RuntimeError) as error:
+                daily.process(report(), NOW + timedelta(minutes=15), state, sender)
+        self.assertNotIn("12345", str(error.exception))
+        sender.send.assert_not_called()
+        self.assertEqual(state.record["status"], "ready")
+        self.assertNotIn("deliveries", state.record)
+
+    def test_primary_rejection_retries_both_and_brett_rejection_retries_only_brett(self):
+        state = MemoryState()
+        sender, calls = self._sender([
+            daily.ApiError("Meta", 400), "wamid.primary", daily.ApiError("Meta", 400), "wamid.brett",
+        ])
+        with patch.dict("os.environ", {"WHATSAPP_TO_BRETT": BRETT}):
+            daily.process(report(), NOW, state, sender)
+            with self.assertRaises(daily.ApiError):
+                daily.process(report(), NOW + timedelta(minutes=15), state, sender)
+            self.assertEqual(state.record["status"], "ready")
+            self.assertNotIn("deliveries", state.record)
+            with self.assertRaises(daily.ApiError):
+                daily.process(report(), NOW + timedelta(minutes=20), state, sender)
+            self.assertEqual([number for number, _ in calls], [PRIMARY, PRIMARY, BRETT])
+            self.assertEqual(state.record["status"], "ready")
+            daily.process(report(), NOW + timedelta(minutes=25), state, sender)
+        self.assertEqual([number for number, _ in calls], [PRIMARY, PRIMARY, BRETT, BRETT])
+        self.assertEqual(calls[1][1], calls[2][1])
+        self.assertEqual(state.record["status"], "accepted")
+
+    def test_uncertain_primary_send_does_not_reach_brett(self):
+        state = MemoryState()
+        sender, calls = self._sender([RuntimeError("network timeout")])
+        with patch.dict("os.environ", {"WHATSAPP_TO_BRETT": BRETT}):
+            daily.process(report(), NOW, state, sender)
+            with self.assertRaises(RuntimeError):
+                daily.process(report(), NOW + timedelta(minutes=15), state, sender)
+            self.assertEqual(state.record["status"], "sending")
+            with self.assertRaises(RuntimeError):
+                daily.process(report(), NOW + timedelta(minutes=30), state, sender)
+        self.assertEqual([number for number, _ in calls], [PRIMARY])
+
+    def test_uncertain_brett_send_does_not_resend_the_primary(self):
+        state = MemoryState()
+        sender, calls = self._sender(["wamid.primary", daily.ApiError("Meta", 408)])
+        with patch.dict("os.environ", {"WHATSAPP_TO_BRETT": BRETT}):
+            daily.process(report(), NOW, state, sender)
+            with self.assertRaises(daily.ApiError):
+                daily.process(report(), NOW + timedelta(minutes=15), state, sender)
+            self.assertEqual(state.record["status"], "sending")
+            with self.assertRaises(RuntimeError):
+                daily.process(report(), NOW + timedelta(minutes=30), state, sender)
+        self.assertEqual([number for number, _ in calls], [PRIMARY, BRETT])
+
+    def test_crash_after_primary_acceptance_sends_only_brett_later(self):
+        state = MemoryState()
+        sender, calls = self._sender(["wamid.primary", "wamid.brett"])
+        original = state.write
+
+        def fail_brett_reservation(value):
+            deliveries = value.get("deliveries") or {}
+            if (value.get("status") == "sending" and
+                    any(item.get("status") == "accepted" for item in deliveries.values())):
+                raise RuntimeError("state unavailable")
+            original(value)
+
+        with patch.dict("os.environ", {"WHATSAPP_TO_BRETT": BRETT}):
+            daily.process(report(), NOW, state, sender)
+            with patch.object(state, "write", side_effect=fail_brett_reservation):
+                with self.assertRaises(RuntimeError):
+                    daily.process(report(), NOW + timedelta(minutes=15), state, sender)
+            self.assertEqual([number for number, _ in calls], [PRIMARY])
+            self.assertEqual(state.record["status"], "ready")
+            daily.process(report(), NOW + timedelta(minutes=20), state, sender)
+        self.assertEqual([number for number, _ in calls], [PRIMARY, BRETT])
+        self.assertEqual(calls[0][1], calls[1][1])
+        self.assertEqual(state.record["status"], "accepted")
+
+    def test_already_accepted_day_does_not_add_brett_later(self):
+        state = MemoryState({"status": "accepted", "accepted_at": NOW.isoformat()})
+        sender, calls = self._sender(["wamid.brett"])
+        with patch.dict("os.environ", {"WHATSAPP_TO_BRETT": BRETT}):
+            daily.process(report(), NOW + timedelta(minutes=30), state, sender)
+        self.assertEqual(calls, [])
+
+    def test_legacy_unconfirmed_send_does_not_add_brett(self):
+        state = MemoryState({"status": "sending", "started_at": NOW.isoformat()})
+        sender, calls = self._sender(["wamid.brett"])
+        with patch.dict("os.environ", {"WHATSAPP_TO_BRETT": BRETT}):
+            with self.assertRaises(RuntimeError):
+                daily.process(report(), NOW + timedelta(minutes=30), state, sender)
+        self.assertEqual(calls, [])
+
+    def test_with_recipient_posts_the_same_template_body(self):
+        sender = daily.MetaSender("test", "123", PRIMARY, "dental3b_resumen_diario", "es_MX", "v23.0")
+        message = daily.CloseMessage(report(), NOW.replace(hour=13, minute=5))
+        with patch.object(daily, "request_json", return_value={"messages": [{"id": "wamid.example"}]}) as api:
+            sender.send(message)
+            sender.with_recipient("+" + BRETT).send(message)
+        payloads = [call.kwargs["payload"] for call in api.call_args_list]
+        self.assertEqual([payload["to"] for payload in payloads], [PRIMARY, BRETT])
+        self.assertEqual(payloads[0]["template"], payloads[1]["template"])
+        self.assertEqual(payloads[0]["template"]["language"]["code"], "es_MX")
+        self.assertEqual(payloads[0]["template"]["name"], "dental3b_resumen_diario")
+        parameters = [item["text"] for item in payloads[0]["template"]["components"][0]["parameters"]]
+        self.assertEqual(parameters[0], "23 Oct 2026 · Cierre detectado: 1:05 p. m. (hora de Georgia)")
 
 
 if __name__ == "__main__":
