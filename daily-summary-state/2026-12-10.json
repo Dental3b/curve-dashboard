@@ -1,1 +1,1 @@
-{"accepted_at": "2026-12-10T15:29:58.995061-05:00", "status": "accepted"}
+{"close_rule": "appointments-v1", "deliveries": {"0eb303fd079571dd7af26b074c3a38f88d8a994ad7e2ad7518e26f0675b7ad43": {"accepted_at": "2026-12-10T15:29:58.995061-05:00", "status": "accepted"}}, "fingerprint": "c74540bb1b80176d00820ac0056632b1b5ea9e6be853213cda9bcf9c663aa514", "ready_since": "2026-12-10T15:14:58.643736-05:00", "status": "ready"}
