@@ -23,6 +23,7 @@ EASTERN = ZoneInfo("America/New_York")
 STATE_BRANCH = "daily-summary-state"
 TERMINAL_STATUSES = {"check out", "checkout", "missed", "cancel", "cancelled", "canceled"}
 CLOSE_RULE = "appointments-v1"
+DEFAULT_BRETT_RECIPIENT = "14049321237"
 
 
 class ApiError(RuntimeError):
@@ -215,14 +216,18 @@ def get_summary(day):
 
 class GitHubState:
     """Durable date-specific records, separate from main; SHA writes reject races."""
-    def __init__(self, day):
+    def __init__(self, day, name=None):
         repo = required("GITHUB_REPOSITORY")
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
             raise RuntimeError("Invalid GITHUB_REPOSITORY")
         self.base = f"https://api.github.com/repos/{repo}"
         self.headers = {"Authorization": f"Bearer {required('GITHUB_TOKEN')}",
                         "Accept": "application/vnd.github+json"}
-        self.path = f"/contents/daily-summary-state/{day.isoformat()}.json"
+        if name is None:
+            name = f"{day.isoformat()}.json"
+        elif name != f"{day.isoformat()}-brett-only.json":
+            raise RuntimeError("Invalid summary state name")
+        self.path = f"/contents/daily-summary-state/{name}"
         self.sha = None
         try:
             self.api("GET", f"/git/ref/heads/{STATE_BRANCH}")
@@ -302,10 +307,10 @@ class MetaSender:
 
 
 def production_recipient():
-    """Optional extra recipient. Empty means the historical single-recipient send."""
+    """Brett's number. WHATSAPP_TO_BRETT overrides it; an empty value uses the default."""
     raw = os.environ.get("WHATSAPP_TO_BRETT", "").strip()
     if not raw:
-        return None
+        raw = DEFAULT_BRETT_RECIPIENT
     number = raw.lstrip("+")
     if not re.fullmatch(r"[1-9][0-9]{7,14}", number):
         raise RuntimeError("Invalid WhatsApp recipient: WHATSAPP_TO_BRETT")
@@ -332,10 +337,10 @@ def delivery_snapshot(deliveries):
 def deliver_close(summary, now, store, sender, record, since, extra):
     """Send the same close to each still-pending recipient, primary first."""
     targets = [sender.recipient]
-    if summary.production != 0 and extra != sender.recipient:
+    if summary.production > 0 and extra != sender.recipient:
         targets.append(extra)
-    elif summary.production == 0:
-        print("Production is zero; the additional recipient is not notified")
+    elif summary.production <= 0:
+        print("Production is not positive; the additional recipient is not notified")
     raw = record.get("deliveries")
     deliveries = {}
     if isinstance(raw, dict):
@@ -421,12 +426,12 @@ def process(summary, now, store, sender):
         return
     extra = production_recipient()
     primary = getattr(sender, "recipient", None)
-    # Zero production still notifies WHATSAPP_TO. The extra recipient is omitted,
-    # and the state write stays the historical single-recipient record.
-    multi = extra is not None and extra != primary and (summary.production != 0 or committed)
+    # WHATSAPP_TO still receives a zero or negative day. Brett does not, and that
+    # day's state record stays the historical single-recipient write.
+    multi = extra is not None and extra != primary and (summary.production > 0 or committed)
     if not multi:
-        if extra is not None and extra != primary and summary.production == 0:
-            print("Production is zero; the additional recipient is not notified")
+        if extra is not None and extra != primary and summary.production <= 0:
+            print("Production is not positive; the additional recipient is not notified")
         # Record intent BEFORE POST. An ambiguous network failure must not trigger duplicates.
         store.write({"status": "sending", "started_at": now.isoformat()})
         try:
@@ -442,14 +447,65 @@ def process(summary, now, store, sender):
     deliver_close(summary, now, store, sender, record, since, extra)
 
 
+def send_brett_only(summary, now, day_store, brett_store, sender):
+    """Send one date to Brett only. The WHATSAPP_TO state file is read, not updated."""
+    now = now.astimezone(EASTERN)
+    extra = production_recipient()
+    if summary.production <= 0:
+        print("Production is not positive; the additional recipient is not notified")
+        return
+    record = brett_store.read()
+    status = record.get("status")
+    if status == "accepted":
+        print("Already accepted by Meta for this date; skipping")
+        return
+    if status == "sending":
+        raise RuntimeError("Previous send is unconfirmed; check Meta before resetting the date's state")
+    detected = now
+    previous = day_store.read()
+    raw = previous.get("ready_since") if isinstance(previous, dict) else None
+    if isinstance(raw, str):
+        try:
+            detected = datetime.fromisoformat(raw)
+        except ValueError:
+            detected = now
+    message = CloseMessage(summary, detected)
+    brett_store.write({"status": "sending", "started_at": now.isoformat()})
+    try:
+        sender.with_recipient(extra).send(message)
+    except ApiError as error:
+        if 400 <= error.status < 500 and error.status != 408:
+            if record.get("status") in {"ready", "waiting", "sending", "accepted"}:
+                brett_store.write(record)
+            else:
+                brett_store.write({"status": "waiting"})
+        raise
+    brett_store.write({"status": "accepted", "accepted_at": now.isoformat()})
+    print("Meta accepted the message; delivery confirmation requires the existing WhatsApp webhook")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--send", action="store_true", help="Send when configured and daily close is ready")
-    parser.add_argument("--date", type=date.fromisoformat, help="Date for a read-only preview")
+    parser.add_argument("--only-brett", action="store_true",
+                        help="Send one date only to the Brett recipient, not WHATSAPP_TO")
+    parser.add_argument("--date", type=date.fromisoformat,
+                        help="Preview date, or the date for --only-brett (default: today in Georgia)")
     args = parser.parse_args()
+    if args.only_brett and args.send:
+        raise RuntimeError("--only-brett sends only to the Brett recipient; do not combine it with --send")
     if args.send and args.date:
         raise RuntimeError("--date is only available for previews")
     now = datetime.now(EASTERN)
+    if args.only_brett:
+        if os.environ.get("DAILY_SUMMARY_ENABLED") != "true":
+            raise RuntimeError("Set DAILY_SUMMARY_ENABLED=true after configuring the approved template")
+        sender = MetaSender.from_environment()
+        day = args.date or now.date()
+        summary = get_summary(day)
+        send_brett_only(summary, datetime.now(EASTERN), GitHubState(day),
+                        GitHubState(day, f"{day.isoformat()}-brett-only.json"), sender)
+        return
     sender = None
     if args.send:
         if os.environ.get("DAILY_SUMMARY_ENABLED") != "true":

@@ -4,12 +4,33 @@ import io
 import json
 import os
 import unittest
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 import daily_summary as daily
+
+_REAL_PRODUCTION_RECIPIENT = daily.production_recipient
+
+
+@contextmanager
+def brett_env(number=None):
+    """Use the real recipient resolver. None leaves the variable unset."""
+    with patch.object(daily, "production_recipient", _REAL_PRODUCTION_RECIPIENT):
+        if number is None:
+            saved = os.environ.pop("WHATSAPP_TO_BRETT", None)
+            try:
+                yield
+            finally:
+                if saved is None:
+                    os.environ.pop("WHATSAPP_TO_BRETT", None)
+                else:
+                    os.environ["WHATSAPP_TO_BRETT"] = saved
+        else:
+            with patch.dict(os.environ, {"WHATSAPP_TO_BRETT": number}):
+                yield
 
 
 DAY = date(2026, 10, 23)
@@ -62,6 +83,10 @@ class DailySummaryTests(unittest.TestCase):
         self.addCleanup(quiet.stop)
         self._brett = os.environ.pop("WHATSAPP_TO_BRETT", None)
         self.addCleanup(self._restore_brett_env)
+        # Close-machine tests keep a single recipient. Brett cases opt into the real resolver.
+        self._no_brett = patch.object(daily, "production_recipient", return_value=None)
+        self._no_brett.start()
+        self.addCleanup(self._no_brett.stop)
 
     def _restore_brett_env(self):
         if self._brett is None:
@@ -406,7 +431,7 @@ class DailySummaryTests(unittest.TestCase):
     def test_brett_receives_the_same_close_and_a_retry_does_not_repeat_it(self):
         state = MemoryState()
         sender, calls = self._sender(["wamid.primary", "wamid.brett"])
-        with patch.dict("os.environ", {"WHATSAPP_TO_BRETT": "+" + BRETT}):
+        with brett_env("+" + BRETT):
             daily.process(report(), NOW, state, sender)
             daily.process(report(), NOW + timedelta(minutes=14), state, sender)
             self.assertEqual(calls, [])
@@ -424,7 +449,7 @@ class DailySummaryTests(unittest.TestCase):
         state, sender = MemoryState(), Mock()
         sender.recipient = PRIMARY
         summary = report(production=Decimal("0"), patients=0)
-        with patch.dict("os.environ", {"WHATSAPP_TO_BRETT": BRETT}):
+        with brett_env(BRETT):
             daily.process(summary, NOW, state, sender)
             daily.process(summary, NOW + timedelta(minutes=15), state, sender)
         sender.send.assert_called_once()
@@ -432,30 +457,41 @@ class DailySummaryTests(unittest.TestCase):
         self.assertEqual(set(state.record), {"status", "accepted_at"})
         self.assertFalse(hasattr(sender, "with_recipient") and sender.with_recipient.called)
 
-    def test_negative_production_still_notifies_brett(self):
+    def test_negative_production_notifies_the_existing_recipient_only(self):
         state = MemoryState()
-        sender, calls = self._sender(["wamid.primary", "wamid.brett"])
+        sender, calls = self._sender(["wamid.primary"])
         summary = report(production=Decimal("-1.00"))
-        with patch.dict("os.environ", {"WHATSAPP_TO_BRETT": BRETT}):
+        with brett_env(BRETT):
             daily.process(summary, NOW, state, sender)
             daily.process(summary, NOW + timedelta(minutes=15), state, sender)
-        self.assertEqual([number for number, _ in calls], [PRIMARY, BRETT])
+        self.assertEqual([number for number, _ in calls], [PRIMARY])
+        self.assertEqual(set(state.record), {"status", "accepted_at"})
 
-    def test_blank_or_same_brett_number_keeps_a_single_send(self):
-        for value in ("", "   ", PRIMARY):
+    def test_same_brett_number_keeps_a_single_send(self):
+        state, sender = MemoryState(), Mock()
+        sender.recipient = PRIMARY
+        with brett_env(PRIMARY):
+            daily.process(report(), NOW, state, sender)
+            daily.process(report(), NOW + timedelta(minutes=15), state, sender)
+        sender.send.assert_called_once()
+        self.assertEqual(set(state.record), {"status", "accepted_at"})
+
+    def test_missing_or_blank_brett_variable_defaults_to_the_office_number(self):
+        for value in (None, "", "   "):
             with self.subTest(value=value):
-                state, sender = MemoryState(), Mock()
-                sender.recipient = PRIMARY
-                with patch.dict("os.environ", {"WHATSAPP_TO_BRETT": value}):
-                    daily.process(report(), NOW, state, sender)
-                    daily.process(report(), NOW + timedelta(minutes=15), state, sender)
-                sender.send.assert_called_once()
-                self.assertEqual(set(state.record), {"status", "accepted_at"})
+                with brett_env(value):
+                    self.assertEqual(daily.production_recipient(), daily.DEFAULT_BRETT_RECIPIENT)
+        state = MemoryState()
+        sender, calls = self._sender(["wamid.primary", "wamid.brett"])
+        with brett_env(None):
+            daily.process(report(), NOW, state, sender)
+            daily.process(report(), NOW + timedelta(minutes=15), state, sender)
+        self.assertEqual([number for number, _ in calls], [PRIMARY, daily.DEFAULT_BRETT_RECIPIENT])
 
     def test_invalid_brett_number_does_not_send_or_echo_the_value(self):
         state, sender = MemoryState(), Mock()
         sender.recipient = PRIMARY
-        with patch.dict("os.environ", {"WHATSAPP_TO_BRETT": "12345"}):
+        with brett_env("12345"):
             daily.process(report(), NOW, state, sender)
             with self.assertRaises(RuntimeError) as error:
                 daily.process(report(), NOW + timedelta(minutes=15), state, sender)
@@ -469,7 +505,7 @@ class DailySummaryTests(unittest.TestCase):
         sender, calls = self._sender([
             daily.ApiError("Meta", 400), "wamid.primary", daily.ApiError("Meta", 400), "wamid.brett",
         ])
-        with patch.dict("os.environ", {"WHATSAPP_TO_BRETT": BRETT}):
+        with brett_env(BRETT):
             daily.process(report(), NOW, state, sender)
             with self.assertRaises(daily.ApiError):
                 daily.process(report(), NOW + timedelta(minutes=15), state, sender)
@@ -487,7 +523,7 @@ class DailySummaryTests(unittest.TestCase):
     def test_uncertain_primary_send_does_not_reach_brett(self):
         state = MemoryState()
         sender, calls = self._sender([RuntimeError("network timeout")])
-        with patch.dict("os.environ", {"WHATSAPP_TO_BRETT": BRETT}):
+        with brett_env(BRETT):
             daily.process(report(), NOW, state, sender)
             with self.assertRaises(RuntimeError):
                 daily.process(report(), NOW + timedelta(minutes=15), state, sender)
@@ -499,7 +535,7 @@ class DailySummaryTests(unittest.TestCase):
     def test_uncertain_brett_send_does_not_resend_the_primary(self):
         state = MemoryState()
         sender, calls = self._sender(["wamid.primary", daily.ApiError("Meta", 408)])
-        with patch.dict("os.environ", {"WHATSAPP_TO_BRETT": BRETT}):
+        with brett_env(BRETT):
             daily.process(report(), NOW, state, sender)
             with self.assertRaises(daily.ApiError):
                 daily.process(report(), NOW + timedelta(minutes=15), state, sender)
@@ -520,7 +556,7 @@ class DailySummaryTests(unittest.TestCase):
                 raise RuntimeError("state unavailable")
             original(value)
 
-        with patch.dict("os.environ", {"WHATSAPP_TO_BRETT": BRETT}):
+        with brett_env(BRETT):
             daily.process(report(), NOW, state, sender)
             with patch.object(state, "write", side_effect=fail_brett_reservation):
                 with self.assertRaises(RuntimeError):
@@ -535,14 +571,14 @@ class DailySummaryTests(unittest.TestCase):
     def test_already_accepted_day_does_not_add_brett_later(self):
         state = MemoryState({"status": "accepted", "accepted_at": NOW.isoformat()})
         sender, calls = self._sender(["wamid.brett"])
-        with patch.dict("os.environ", {"WHATSAPP_TO_BRETT": BRETT}):
+        with brett_env(BRETT):
             daily.process(report(), NOW + timedelta(minutes=30), state, sender)
         self.assertEqual(calls, [])
 
     def test_legacy_unconfirmed_send_does_not_add_brett(self):
         state = MemoryState({"status": "sending", "started_at": NOW.isoformat()})
         sender, calls = self._sender(["wamid.brett"])
-        with patch.dict("os.environ", {"WHATSAPP_TO_BRETT": BRETT}):
+        with brett_env(BRETT):
             with self.assertRaises(RuntimeError):
                 daily.process(report(), NOW + timedelta(minutes=30), state, sender)
         self.assertEqual(calls, [])
@@ -560,6 +596,109 @@ class DailySummaryTests(unittest.TestCase):
         self.assertEqual(payloads[0]["template"]["name"], "dental3b_resumen_diario")
         parameters = [item["text"] for item in payloads[0]["template"]["components"][0]["parameters"]]
         self.assertEqual(parameters[0], "23 Oct 2026 · Cierre detectado: 1:05 p. m. (hora de Georgia)")
+
+    def test_only_brett_sends_that_date_without_touching_the_primary_state(self):
+        day = date(2026, 12, 11)
+        summary = report(day=day)
+        detected = datetime(2026, 12, 11, 18, 19, tzinfo=daily.EASTERN)
+        day_state = MemoryState({"status": "accepted", "accepted_at": detected.isoformat(),
+                                 "ready_since": detected.isoformat()})
+        brett_state = MemoryState()
+        sender, calls = self._sender(["wamid.brett"])
+        before = copy.deepcopy(day_state.record)
+        with brett_env(BRETT):
+            daily.send_brett_only(summary, NOW, day_state, brett_state, sender)
+            daily.send_brett_only(summary, NOW, day_state, brett_state, sender)
+        self.assertEqual([number for number, _ in calls], [BRETT])
+        self.assertIn("6:19 p. m.", calls[0][1][0])
+        self.assertEqual(day_state.record, before)
+        self.assertEqual(brett_state.record["status"], "accepted")
+        self.assertNotIn(BRETT, json.dumps(brett_state.record))
+        self.assertNotIn(PRIMARY, json.dumps(brett_state.record))
+
+    def test_only_brett_skips_zero_and_negative_production(self):
+        for production in (Decimal("0"), Decimal("-5")):
+            with self.subTest(production=production):
+                day_state, brett_state = MemoryState({"status": "ready"}), MemoryState()
+                sender, calls = self._sender(["wamid.brett"])
+                with brett_env(BRETT):
+                    daily.send_brett_only(report(production=production), NOW, day_state, brett_state, sender)
+                self.assertEqual(calls, [])
+                self.assertEqual(brett_state.record, {})
+                self.assertEqual(day_state.record["status"], "ready")
+
+    def test_only_brett_rejection_can_retry_and_an_uncertain_send_cannot(self):
+        sender, calls = self._sender([daily.ApiError("Meta", 400), "wamid.brett"])
+        brett_state = MemoryState()
+        with brett_env(BRETT):
+            with self.assertRaises(daily.ApiError):
+                daily.send_brett_only(report(), NOW, MemoryState(), brett_state, sender)
+            self.assertEqual(brett_state.record["status"], "waiting")
+            daily.send_brett_only(report(), NOW, MemoryState(), brett_state, sender)
+        self.assertEqual([number for number, _ in calls], [BRETT, BRETT])
+        self.assertEqual(brett_state.record["status"], "accepted")
+
+        sender, calls = self._sender([RuntimeError("network timeout")])
+        brett_state = MemoryState()
+        with brett_env(BRETT):
+            with self.assertRaises(RuntimeError):
+                daily.send_brett_only(report(), NOW, MemoryState(), brett_state, sender)
+            self.assertEqual(brett_state.record["status"], "sending")
+            with self.assertRaises(RuntimeError):
+                daily.send_brett_only(report(), NOW, MemoryState(), brett_state, sender)
+        self.assertEqual([number for number, _ in calls], [BRETT])
+
+    def test_only_brett_command_uses_the_given_date_and_not_the_primary_recipient(self):
+        day = date(2026, 12, 11)
+        summary = report(day=day)
+        stores = {}
+
+        def state_for(report_day, name=None):
+            key = name or f"{report_day.isoformat()}.json"
+            if key not in stores:
+                record = {"status": "accepted", "ready_since": "2026-12-11T18:19:00-05:00"} if name is None else {}
+                stores[key] = MemoryState(record)
+            return stores[key]
+
+        sender, calls = self._sender(["wamid.brett"])
+        with patch("sys.argv", ["daily_summary.py", "--only-brett", "--date", "2026-12-11"]), \
+             patch.dict("os.environ", {"DAILY_SUMMARY_ENABLED": "true"}), \
+             patch.object(daily, "get_summary", return_value=summary) as fetch, \
+             patch.object(daily.MetaSender, "from_environment", return_value=sender), \
+             patch.object(daily, "GitHubState", side_effect=state_for), \
+             brett_env(BRETT):
+            daily.main()
+        fetch.assert_called_once_with(day)
+        self.assertEqual([number for number, _ in calls], [BRETT])
+        self.assertNotIn(PRIMARY, [number for number, _ in calls])
+        self.assertEqual(stores[f"{day.isoformat()}.json"].record["status"], "accepted")
+        self.assertEqual(stores[f"{day.isoformat()}-brett-only.json"].record["status"], "accepted")
+
+    def test_only_brett_command_defaults_to_today_in_georgia(self):
+        today = datetime(2026, 12, 11, 15, 21, tzinfo=daily.EASTERN)
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return today
+
+        summary = report(day=today.date(), production=Decimal("0"))
+        with patch("sys.argv", ["daily_summary.py", "--only-brett"]), \
+             patch.dict("os.environ", {"DAILY_SUMMARY_ENABLED": "true"}), \
+             patch.object(daily, "datetime", Clock), \
+             patch.object(daily, "get_summary", return_value=summary) as fetch, \
+             patch.object(daily.MetaSender, "from_environment", return_value=Mock()), \
+             patch.object(daily, "GitHubState", return_value=MemoryState()), \
+             brett_env(BRETT):
+            daily.main()
+        fetch.assert_called_once_with(date(2026, 12, 11))
+
+    def test_only_brett_refuses_to_combine_with_the_primary_send(self):
+        with patch("sys.argv", ["daily_summary.py", "--only-brett", "--send"]), \
+             patch.object(daily, "get_summary") as fetch:
+            with self.assertRaises(RuntimeError):
+                daily.main()
+        fetch.assert_not_called()
 
 
 if __name__ == "__main__":
