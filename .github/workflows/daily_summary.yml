@@ -18,9 +18,13 @@ on:
         type: boolean
         default: false
       report_date:
-        description: 'Optional YYYY-MM-DD for a read-only preview'
+        description: 'YYYY-MM-DD. Preview date, or the Brett-only date (empty = today, Georgia time)'
         type: string
         default: ''
+      only_brett:
+        description: 'Send the selected date only to Brett, not to WHATSAPP_TO'
+        type: boolean
+        default: false
 
 concurrency:
   group: dental3b-daily-summary
@@ -33,7 +37,7 @@ jobs:
   send-summary:
     # Delivery was tested and confirmed; false remains an explicit pause switch.
     if: >-
-      (github.event_name == 'workflow_dispatch' && !inputs.send) ||
+      (github.event_name == 'workflow_dispatch' && !inputs.send && !inputs.only_brett) ||
       (github.ref == 'refs/heads/main' && (vars.DAILY_SUMMARY_ENABLED || 'true') == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 345
@@ -51,6 +55,14 @@ jobs:
             python -u monitor_daily_summary.py --send
             exit 0
           fi
+          if [[ "$ONLY_BRETT" == "true" ]]; then
+            args=(--only-brett)
+            if [[ -n "$REPORT_DATE" ]]; then
+              args+=(--date "$REPORT_DATE")
+            fi
+            python -u daily_summary.py "${args[@]}"
+            exit 0
+          fi
           args=()
           if [[ "$SEND_REQUESTED" == "true" ]]; then
             args+=(--send)
@@ -62,6 +74,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           SEND_REQUESTED: ${{ inputs.send }}
+          ONLY_BRETT: ${{ inputs.only_brett }}
           REPORT_DATE: ${{ inputs.report_date }}
           DAILY_SUMMARY_ENABLED: ${{ vars.DAILY_SUMMARY_ENABLED || 'true' }}
           CURVE_CLIENT_ID: ${{ secrets.CURVE_CLIENT_ID }}
@@ -69,8 +82,7 @@ jobs:
           WHATSAPP_TOKEN: ${{ secrets.WHATSAPP_TOKEN }}
           WHATSAPP_PHONE_NUMBER_ID: ${{ vars.WHATSAPP_PHONE_NUMBER_ID }}
           WHATSAPP_TO: ${{ vars.WHATSAPP_TO }}
-          # Empty until the variable exists: the historical recipient is unchanged.
-          WHATSAPP_TO_BRETT: ${{ vars.WHATSAPP_TO_BRETT }}
+          WHATSAPP_TO_BRETT: ${{ vars.WHATSAPP_TO_BRETT || '14049321237' }}
           WHATSAPP_TEMPLATE_NAME: ${{ vars.WHATSAPP_TEMPLATE_NAME }}
           WHATSAPP_TEMPLATE_LANGUAGE: 'es_MX'
           WHATSAPP_GRAPH_VERSION: ${{ vars.WHATSAPP_GRAPH_VERSION }}
