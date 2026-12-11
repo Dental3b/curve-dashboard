@@ -1,1 +1,1 @@
-{"deliveries": {"0eb303fd079571dd7af26b074c3a38f88d8a994ad7e2ad7518e26f0675b7ad43": {"started_at": "2026-12-11T14:49:26.936655-05:00", "status": "sending"}}, "started_at": "2026-12-11T14:49:26.936655-05:00", "status": "sending"}
+{"close_rule": "appointments-v1", "deliveries": {"0eb303fd079571dd7af26b074c3a38f88d8a994ad7e2ad7518e26f0675b7ad43": {"accepted_at": "2026-12-11T14:49:26.936655-05:00", "status": "accepted"}}, "fingerprint": "396b81270e4c38828de831d3c0c6b8030e06abb23935b9c05ca1476c0974ceae", "ready_since": "2026-12-11T14:34:26.865301-05:00", "status": "ready"}
