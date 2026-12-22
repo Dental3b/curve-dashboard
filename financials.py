@@ -435,23 +435,23 @@ def production_by_provider_rows(
             "Provider": name,
             "Production": _table_money(values["Production"]),
             "Collections": _table_money(values["Collections"]),
-            "Diff": _table_money(values["Production"] - values["Collections"]),
             "% of Prod": f"{share:.1f}%",
+            "Diff": _table_money(values["Production"] - values["Collections"]),
         })
     rows.append({
         "Provider": "Advanced",
         "Production": "$0.00",
         "Collections": _table_money(advanced),
-        "Diff": _table_money(Decimal(0) - advanced),
         "% of Prod": "0.0%",
+        "Diff": _table_money(Decimal(0) - advanced),
     })
     total_collections = provider_collections + advanced
     rows.append({
         "Provider": "TOTAL",
         "Production": _table_money(total_production),
         "Collections": _table_money(total_collections),
-        "Diff": _table_money(total_production - total_collections),
         "% of Prod": "100%",
+        "Diff": _table_money(total_production - total_collections),
     })
     return rows
 
