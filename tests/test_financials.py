@@ -263,7 +263,7 @@ class ProductionByProviderTests(unittest.TestCase):
         )
         self.assertEqual(
             list(rows[0].keys()),
-            ["Provider", "Production", "Collections", "Diff", "% of Prod"],
+            ["Provider", "Production", "Collections", "% of Prod", "Diff"],
         )
         advanced = rows[-2]
         total = rows[-1]
@@ -350,7 +350,7 @@ class ProductionByProviderTests(unittest.TestCase):
         self.assertEqual(summarize_ledger(ledger).collections, Decimal("16828.74"))
         self.assertEqual(
             list(rows[-1].keys()),
-            ["Provider", "Production", "Collections", "Diff", "% of Prod"],
+            ["Provider", "Production", "Collections", "% of Prod", "Diff"],
         )
 
     def test_provider_collections_above_production_show_negative_diff(self):
