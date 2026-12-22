@@ -263,7 +263,7 @@ class ProductionByProviderTests(unittest.TestCase):
         )
         self.assertEqual(
             list(rows[0].keys()),
-            ["Provider", "Production", "Collections", "% of Prod"],
+            ["Provider", "Production", "Collections", "Diff", "% of Prod"],
         )
         advanced = rows[-2]
         total = rows[-1]
@@ -271,11 +271,15 @@ class ProductionByProviderTests(unittest.TestCase):
         self.assertEqual(advanced["Production"], "$0.00")
         self.assertEqual(advanced["% of Prod"], "0.0%")
         self.assertEqual(advanced["Collections"], "$340.50")
+        self.assertEqual(advanced["Diff"], "-$340.50")
         self.assertEqual(advanced_collections(ledger), Decimal("340.50"))
         self.assertEqual(rows[0]["Collections"], "$400.00")
+        self.assertEqual(rows[0]["Diff"], "$600.00")
+        self.assertEqual(rows[1]["Diff"], "$100.00")
         self.assertEqual(total["Collections"], "$740.50")
         self.assertEqual(total["Collections"], f"${summary.collections:,.2f}")
         self.assertEqual(total["Production"], "$1,100.00")
+        self.assertEqual(total["Diff"], "$359.50")
         self.assertEqual(summary.collections, Decimal("740.50"))
 
     def test_account_credit_application_is_not_counted_again(self):
@@ -292,8 +296,11 @@ class ProductionByProviderTests(unittest.TestCase):
         rows = production_by_provider_rows(ledger, self.staff)
         by_name = {row["Provider"]: row for row in rows}
         self.assertEqual(by_name["Abboss Sharifzadeh"]["Collections"], "$0.00")
+        self.assertEqual(by_name["Abboss Sharifzadeh"]["Diff"], "$300.00")
         self.assertEqual(by_name["Advanced"]["Collections"], "$300.00")
+        self.assertEqual(by_name["Advanced"]["Diff"], "-$300.00")
         self.assertEqual(by_name["TOTAL"]["Collections"], "$300.00")
+        self.assertEqual(by_name["TOTAL"]["Diff"], "$0.00")
         self.assertEqual(
             by_name["TOTAL"]["Collections"],
             f"${summarize_ledger(ledger).collections:,.2f}",
@@ -306,8 +313,10 @@ class ProductionByProviderTests(unittest.TestCase):
         rows = production_by_provider_rows(ledger, self.staff)
         self.assertEqual([row["Provider"] for row in rows], ["Advanced", "TOTAL"])
         self.assertEqual(rows[0]["Collections"], "$125.10")
+        self.assertEqual(rows[0]["Diff"], "-$125.10")
         self.assertEqual(rows[1]["Collections"], "$125.10")
         self.assertEqual(rows[1]["Production"], "$0.00")
+        self.assertEqual(rows[1]["Diff"], "-$125.10")
 
     def test_blank_ledger_has_no_provider_rows(self):
         self.assertEqual(production_by_provider_rows([], self.staff), [])
@@ -333,9 +342,30 @@ class ProductionByProviderTests(unittest.TestCase):
         rows = production_by_provider_rows(ledger, self.staff)
         self.assertEqual(rows[-2]["Provider"], "Advanced")
         self.assertEqual(rows[-2]["Collections"], "$2,642.00")
+        self.assertEqual(rows[-2]["Diff"], "-$2,642.00")
         self.assertEqual(rows[-1]["Provider"], "TOTAL")
         self.assertEqual(rows[-1]["Collections"], "$16,828.74")
+        self.assertEqual(rows[-1]["Production"], "$19,122.99")
+        self.assertEqual(rows[-1]["Diff"], "$2,294.25")
         self.assertEqual(summarize_ledger(ledger).collections, Decimal("16828.74"))
+        self.assertEqual(
+            list(rows[-1].keys()),
+            ["Provider", "Production", "Collections", "Diff", "% of Prod"],
+        )
+
+    def test_provider_collections_above_production_show_negative_diff(self):
+        ledger = [
+            provider_entry("2", transaction_type="Invoice", production="100.00"),
+            provider_entry("2", payment_type="Visa", payments="250.00"),
+        ]
+        rows = production_by_provider_rows(ledger, self.staff)
+        jenny = rows[0]
+        self.assertEqual(jenny["Provider"], "Jenny Nunez")
+        self.assertEqual(jenny["Production"], "$100.00")
+        self.assertEqual(jenny["Collections"], "$250.00")
+        self.assertEqual(jenny["Diff"], "-$150.00")
+        self.assertEqual(rows[-1]["Provider"], "TOTAL")
+        self.assertEqual(rows[-1]["Diff"], "-$150.00")
 
 
 if __name__ == "__main__":

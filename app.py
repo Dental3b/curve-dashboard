@@ -516,7 +516,7 @@ st.subheader("3. Production & Collections by Provider")
 if ledger:
     rows = production_by_provider_rows(ledger, staff)
     if rows:
-        table = pd.DataFrame(rows)[["Provider", "Production", "Collections", "% of Prod"]]
+        table = pd.DataFrame(rows)[["Provider", "Production", "Collections", "Diff", "% of Prod"]]
         st.dataframe(table, use_container_width=True, hide_index=True, height=min(450, 40 + 35 * len(rows)))
     else:
         st.info("No production data in ledger for this range.")

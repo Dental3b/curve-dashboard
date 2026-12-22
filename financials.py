@@ -357,6 +357,8 @@ def _detail_key(row: Detail):
 
 
 def _table_money(amount: Decimal) -> str:
+    if amount < 0:
+        return f"-${abs(amount):,.2f}"
     return f"${amount:,.2f}"
 
 
@@ -404,6 +406,7 @@ def production_by_provider_rows(
 
     Provider Collections stay the payments applied to that provider. Advances
     sit on their own row so TOTAL Collections equals Financials Collected.
+    Diff is Production minus Collections, including on Advanced and TOTAL.
     """
     staff_by_id = _staff_names(staff)
     by_provider: dict[str, dict[str, Decimal]] = {}
@@ -432,18 +435,22 @@ def production_by_provider_rows(
             "Provider": name,
             "Production": _table_money(values["Production"]),
             "Collections": _table_money(values["Collections"]),
+            "Diff": _table_money(values["Production"] - values["Collections"]),
             "% of Prod": f"{share:.1f}%",
         })
     rows.append({
         "Provider": "Advanced",
         "Production": "$0.00",
         "Collections": _table_money(advanced),
+        "Diff": _table_money(Decimal(0) - advanced),
         "% of Prod": "0.0%",
     })
+    total_collections = provider_collections + advanced
     rows.append({
         "Provider": "TOTAL",
         "Production": _table_money(total_production),
-        "Collections": _table_money(provider_collections + advanced),
+        "Collections": _table_money(total_collections),
+        "Diff": _table_money(total_production - total_collections),
         "% of Prod": "100%",
     })
     return rows
