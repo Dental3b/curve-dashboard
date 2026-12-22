@@ -33,7 +33,7 @@ import whatsapp_funnel as _whatsapp_funnel
 importlib.reload(_whatsapp_funnel)
 
 from curve_api import CurveAPI, IncompletePagination, _get_secret
-from financials import render_period_financials, summarize_ledger
+from financials import production_by_provider_rows, render_period_financials, summarize_ledger
 from month_projection import (
     active_appointment_ids,
     appointment_ids,
@@ -510,44 +510,14 @@ else:
     st.info("Treatment plan data not available.")
 
 # ---------------------------------------------------------------------------
-# 3. Production by Provider (dollars from ledger)
+# 3. Production & Collections by Provider (dollars from ledger)
 # ---------------------------------------------------------------------------
-st.subheader("3. Production by Provider")
+st.subheader("3. Production & Collections by Provider")
 if ledger:
-    staff_by_id = {str(s.get("id")): f"{s.get('firstName','')} {s.get('lastName','')}".strip() or s.get("shortName") or str(s.get("id")) for s in staff}
-    prov_prod = {}
-    for entry in ledger:
-        calc = entry.get("calculations") or {}
-        prod = Decimal(str(calc.get("production") or 0))
-        pay = Decimal(str(calc.get("payments") or 0))
-        if prod == 0 and pay == 0:
-            continue
-        p2 = entry.get("provider2") or {}
-        pid = str(p2.get("id") or "")
-        name = staff_by_id.get(pid) or p2.get("kind") or "Unknown"
-        if name not in prov_prod:
-            prov_prod[name] = {"Production": Decimal(0), "Collections": Decimal(0)}
-        prov_prod[name]["Production"] += prod
-        prov_prod[name]["Collections"] += pay
-    if prov_prod:
-        total_prod = sum(v["Production"] for v in prov_prod.values())
-        total_coll = sum(v["Collections"] for v in prov_prod.values())
-        rows = []
-        for name, vals in sorted(prov_prod.items(), key=lambda x: -x[1]["Production"]):
-            pct_prod = (float(vals["Production"]) / float(total_prod) * 100) if total_prod else 0
-            rows.append({
-                "Provider": name,
-                "Production": f"${vals['Production']:,.2f}",
-                "% of Prod": f"{pct_prod:.1f}%",
-                "Collections": f"${vals['Collections']:,.2f}",
-            })
-        rows.append({
-            "Provider": "TOTAL",
-            "Production": f"${total_prod:,.2f}",
-            "% of Prod": "100%",
-            "Collections": f"${total_coll:,.2f}",
-        })
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True, height=min(450, 40 + 35 * len(rows)))
+    rows = production_by_provider_rows(ledger, staff)
+    if rows:
+        table = pd.DataFrame(rows)[["Provider", "Production", "Collections", "% of Prod"]]
+        st.dataframe(table, use_container_width=True, hide_index=True, height=min(450, 40 + 35 * len(rows)))
     else:
         st.info("No production data in ledger for this range.")
 else:

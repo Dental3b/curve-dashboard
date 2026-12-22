@@ -5,7 +5,9 @@ from financials import (
     BANK,
     PENDING,
     UNCLASSIFIED,
+    advanced_collections,
     month_projection_rows,
+    production_by_provider_rows,
     summarize_ledger,
     summary_rows,
 )
@@ -229,6 +231,111 @@ class LedgerMathTests(unittest.TestCase):
         self.assertEqual(summary.saldo, Decimal(0))
         self.assertEqual(summary.collections, Decimal(0))
         self.assertTrue(summary.identities_hold())
+
+
+def provider_entry(provider_id, provider_kind="Dentist", **calculations):
+    row = entry(**calculations)
+    row["provider2"] = {"id": provider_id, "kind": provider_kind}
+    return row
+
+
+class ProductionByProviderTests(unittest.TestCase):
+    staff = [
+        {"id": "1", "firstName": "Abboss", "lastName": "Sharifzadeh"},
+        {"id": "2", "firstName": "Jenny", "lastName": "Nunez"},
+        {"id": "3", "firstName": "", "lastName": "", "shortName": "Dental 3B"},
+    ]
+
+    def test_advanced_row_sits_above_total_and_matches_financials(self):
+        ledger = [
+            provider_entry("1", transaction_type="Invoice", production="1000.00", code="D0120"),
+            provider_entry("1", payment_type="Visa", payments="400.00"),
+            provider_entry("2", transaction_type="Invoice", production="100.00"),
+            provider_entry("3", transaction_type="Deposit", payment_type="Cash", deposits="250.00"),
+            provider_entry("3", transaction_type="Deposit", payment_type="CHERRY", deposits="75.50"),
+            entry(transaction_type="Overpayment", payment_type="Visa", overpayments="20.00"),
+            entry(payment_type="Cash", paymentRefunds="5.00"),
+        ]
+        rows = production_by_provider_rows(ledger, self.staff)
+        self.assertEqual(
+            [row["Provider"] for row in rows],
+            ["Abboss Sharifzadeh", "Jenny Nunez", "Advanced", "TOTAL"],
+        )
+        self.assertEqual(
+            list(rows[0].keys()),
+            ["Provider", "Production", "Collections", "% of Prod"],
+        )
+        advanced = rows[-2]
+        total = rows[-1]
+        summary = summarize_ledger(ledger)
+        self.assertEqual(advanced["Production"], "$0.00")
+        self.assertEqual(advanced["% of Prod"], "0.0%")
+        self.assertEqual(advanced["Collections"], "$340.50")
+        self.assertEqual(advanced_collections(ledger), Decimal("340.50"))
+        self.assertEqual(rows[0]["Collections"], "$400.00")
+        self.assertEqual(total["Collections"], "$740.50")
+        self.assertEqual(total["Collections"], f"${summary.collections:,.2f}")
+        self.assertEqual(total["Production"], "$1,100.00")
+        self.assertEqual(summary.collections, Decimal("740.50"))
+
+    def test_account_credit_application_is_not_counted_again(self):
+        ledger = [
+            provider_entry("1", transaction_type="Invoice", production="300.00"),
+            provider_entry("3", transaction_type="Deposit", payment_type="Cash", deposits="300.00"),
+            provider_entry(
+                "1",
+                payment_type="Account Credit",
+                paymentsFromAccountCredit="-300.00",
+                totalPayments="300.00",
+            ),
+        ]
+        rows = production_by_provider_rows(ledger, self.staff)
+        by_name = {row["Provider"]: row for row in rows}
+        self.assertEqual(by_name["Abboss Sharifzadeh"]["Collections"], "$0.00")
+        self.assertEqual(by_name["Advanced"]["Collections"], "$300.00")
+        self.assertEqual(by_name["TOTAL"]["Collections"], "$300.00")
+        self.assertEqual(
+            by_name["TOTAL"]["Collections"],
+            f"${summarize_ledger(ledger).collections:,.2f}",
+        )
+
+    def test_deposit_only_range_still_shows_advanced(self):
+        ledger = [
+            provider_entry("3", transaction_type="Deposit", payment_type="Cash", deposits="125.10"),
+        ]
+        rows = production_by_provider_rows(ledger, self.staff)
+        self.assertEqual([row["Provider"] for row in rows], ["Advanced", "TOTAL"])
+        self.assertEqual(rows[0]["Collections"], "$125.10")
+        self.assertEqual(rows[1]["Collections"], "$125.10")
+        self.assertEqual(rows[1]["Production"], "$0.00")
+
+    def test_blank_ledger_has_no_provider_rows(self):
+        self.assertEqual(production_by_provider_rows([], self.staff), [])
+        self.assertEqual(production_by_provider_rows(None, self.staff), [])
+
+    def test_december_owner_collections_match_financials(self):
+        ledger = [
+            provider_entry("1", patient_id="10", transaction_type="Invoice", production="19122.99", code="D0120"),
+            provider_entry("1", patient_id="10", transaction_type="Payment", payment_type="Account Credit",
+                           paymentsFromAccountCredit="-4227.00"),
+            provider_entry("1", patient_id="10", transaction_type="Payment", payment_type="Visa", payments="4310.99"),
+            provider_entry("1", patient_id="11", transaction_type="Payment", payment_type="Visa", payments="473.00"),
+            provider_entry("1", patient_id="10", transaction_type="Payment", payment_type="CHERRY", payments="4016.00"),
+            provider_entry("1", patient_id="10", transaction_type="Payment", payment_type="Mastercard", payments="3612.00"),
+            provider_entry("1", patient_id="10", transaction_type="Payment", payment_type="Debit", payments="745.00"),
+            provider_entry("1", patient_id="10", transaction_type="Payment", payment_type="CareCredit", payments="600.00"),
+            provider_entry("1", patient_id="10", transaction_type="Payment", payment_type="ZELLE", payments="24.90"),
+            provider_entry("1", patient_id="10", transaction_type="Payment", payment_type="Cash", payments="404.85"),
+            provider_entry("3", patient_id="12", transaction_type="Deposit", payment_type="Cash", deposits="2494.00"),
+            provider_entry("3", patient_id="13", transaction_type="Overpayment", payment_type="Account Credit",
+                           overpayments="148.00"),
+        ]
+        rows = production_by_provider_rows(ledger, self.staff)
+        self.assertEqual(rows[-2]["Provider"], "Advanced")
+        self.assertEqual(rows[-2]["Collections"], "$2,642.00")
+        self.assertEqual(rows[-1]["Provider"], "TOTAL")
+        self.assertEqual(rows[-1]["Collections"], "$16,828.74")
+        self.assertEqual(summarize_ledger(ledger).collections, Decimal("16828.74"))
 
 
 if __name__ == "__main__":

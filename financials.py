@@ -356,6 +356,99 @@ def _detail_key(row: Detail):
     return (row.date, row.patient_id, row.movement, row.detail, row.amount)
 
 
+def _table_money(amount: Decimal) -> str:
+    return f"${amount:,.2f}"
+
+
+def _staff_names(staff: list[dict] | None) -> dict[str, str]:
+    names = {}
+    for person in staff or []:
+        staff_id = str(person.get("id"))
+        names[staff_id] = (
+            f"{person.get('firstName', '')} {person.get('lastName', '')}".strip()
+            or person.get("shortName")
+            or staff_id
+        )
+    return names
+
+
+def _provider_name(entry: dict, staff_by_id: dict[str, str]) -> str:
+    provider = entry.get("provider2") or {}
+    provider_id = str(provider.get("id") or "")
+    return staff_by_id.get(provider_id) or provider.get("kind") or "Unknown"
+
+
+def advanced_collections(entries: list[dict] | None) -> Decimal:
+    """New money that is not a provider payment: deposits, overpayments, net of refunds.
+
+    Account-credit applications are excluded. Curve records the deposit when the
+    money arrives and later applies that credit to production; counting both
+    would collect the same dollars twice.
+    """
+    total = Decimal(0)
+    for entry in entries or []:
+        total += (
+            _calc(entry, "deposits")
+            + _calc(entry, "overpayments")
+            - _calc(entry, "paymentRefunds")
+            - _calc(entry, "creditRefunds")
+        )
+    return total
+
+
+def production_by_provider_rows(
+    entries: list[dict] | None,
+    staff: list[dict] | None = None,
+) -> list[dict[str, str]]:
+    """Provider production and collections, with Advanced above TOTAL.
+
+    Provider Collections stay the payments applied to that provider. Advances
+    sit on their own row so TOTAL Collections equals Financials Collected.
+    """
+    staff_by_id = _staff_names(staff)
+    by_provider: dict[str, dict[str, Decimal]] = {}
+    for entry in entries or []:
+        produced = _calc(entry, "production")
+        paid = _calc(entry, "payments")
+        if produced == 0 and paid == 0:
+            continue
+        name = _provider_name(entry, staff_by_id)
+        bucket = by_provider.setdefault(
+            name, {"Production": Decimal(0), "Collections": Decimal(0)}
+        )
+        bucket["Production"] += produced
+        bucket["Collections"] += paid
+
+    advanced = advanced_collections(entries)
+    if not by_provider and advanced == 0:
+        return []
+
+    total_production = sum((row["Production"] for row in by_provider.values()), Decimal(0))
+    provider_collections = sum((row["Collections"] for row in by_provider.values()), Decimal(0))
+    rows = []
+    for name, values in sorted(by_provider.items(), key=lambda item: -item[1]["Production"]):
+        share = (float(values["Production"]) / float(total_production) * 100) if total_production else 0
+        rows.append({
+            "Provider": name,
+            "Production": _table_money(values["Production"]),
+            "Collections": _table_money(values["Collections"]),
+            "% of Prod": f"{share:.1f}%",
+        })
+    rows.append({
+        "Provider": "Advanced",
+        "Production": "$0.00",
+        "Collections": _table_money(advanced),
+        "% of Prod": "0.0%",
+    })
+    rows.append({
+        "Provider": "TOTAL",
+        "Production": _table_money(total_production),
+        "Collections": _table_money(provider_collections + advanced),
+        "% of Prod": "100%",
+    })
+    return rows
+
+
 # Non-breaking spaces keep the indent in Streamlit tables; a normal space is collapsed.
 _CHILD = "\u00a0\u00a0\u00a0\u00a0↳ "
 
